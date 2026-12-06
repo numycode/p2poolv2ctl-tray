@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Tray app + CLI to run and update a testnet5 bitcoind and p2poolv2 node.
+
+  nodectl.py [--hidden]          window + tray icon (--hidden: tray only, used at login)
+  nodectl.py update p2pool|bitcoind [--yes]
+  nodectl.py --selftest
+"""
+import hashlib, json, os, shutil, subprocess, sys, tarfile, tempfile, threading, time, tomllib, urllib.request
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent.parent
+NODE_DIR = BASE / "p2poolv2_node-x86_64-unknown-linux-gnu"
+TOML = NODE_DIR / "p2poolv2.toml"
+BTC_SRC = BASE / "bitcoin-t5"
+BTC_BIN = Path.home() / ".local/opt/bitcoin-t5/bin"
+BTC_CONF = Path.home() / ".bitcoin/bitcoin.conf"
+BTC_REPO, BTC_BRANCH = "https://github.com/fjahr/bitcoin.git", "2026-07-t5-draft"
+GENESIS = "00000000000008c1637e7d3252dc1c333d4546fd6fff6a474b200d674a91d497"
+GH_LATEST = "https://api.github.com/repos/p2poolv2/p2poolv2/releases/latest"
+P2POOL_ASSET = "p2poolv2_node-x86_64-unknown-linux-gnu.tar.xz"
+UNITS = ("bitcoind", "p2poolv2")
+
+
+# ---------- core (no Qt) ----------
+
+def run(cmd, log=print, cwd=None):
+    """Run cmd, stream its output to log, raise on failure."""
+    log("$ " + " ".join(map(str, cmd)))
+    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for line in p.stdout:
+        log(line.rstrip())
+    if p.wait():
+        raise RuntimeError(f"{cmd[0]} exited with {p.returncode}")
+
+
+def out(cmd, timeout=10):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout.strip()
+
+
+def systemctl(*args, log=print):
+    run(["systemctl", "--user", *args], log)
+
+
+def unit_state(unit):
+    return out(["systemctl", "--user", "is-active", unit]) or "unknown"
+
+
+def api_url(toml_text):
+    api = tomllib.loads(toml_text).get("api", {})
+    return f"http://{api.get('hostname', '127.0.0.1')}:{api.get('port', 46885)}"
+
+
+def http_json(url, timeout=5):
+    req = urllib.request.Request(url, headers={"User-Agent": "nodectl"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def btc_cli(*args, timeout=10):
+    r = subprocess.run([BTC_BIN / "bitcoin-cli", f"-conf={BTC_CONF}", *args],
+                       capture_output=True, text=True, timeout=timeout)
+    if r.returncode:
+        raise RuntimeError((r.stderr or r.stdout).strip().splitlines()[-1])
+    return json.loads(r.stdout) if r.stdout.strip()[:1] in "{[" else r.stdout.strip()
+
+
+def ver_tuple(v):
+    return tuple(int(x) for x in v.lstrip("v").split("."))
+
+
+def digest_hex(d):
+    assert d and d.startswith("sha256:"), f"no sha256 digest: {d!r}"
+    return d.split(":", 1)[1]
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def p2pool_installed():
+    try:
+        return out([NODE_DIR / "p2poolv2", "--version"]).split()[-1]
+    except Exception:
+        return "?"
+
+
+def p2pool_latest():
+    """Return the latest release JSON (tag_name, body, assets[].digest)."""
+    return http_json(GH_LATEST, timeout=15)
+
+
+def btc_installed_rev():
+    f = BTC_BIN / "REV"
+    return f.read_text().strip() if f.exists() else "?"
+
+
+def btc_remote_rev():
+    return out(["git", "ls-remote", BTC_REPO, f"refs/heads/{BTC_BRANCH}"], timeout=30).split()[0]
+
+
+def wait_healthy(url, secs=60):
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            with urllib.request.urlopen(url + "/health", timeout=3) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(2)
+    return False
+
+
+def update_p2pool(release, log=print):
+    tag = release["tag_name"]
+    assets = {a["name"]: a for a in release["assets"]}
+    tmp = Path(tempfile.mkdtemp(prefix="p2pool-upd-"))
+    try:
+        files = {}
+        for name in (P2POOL_ASSET, "dashboard.tar.gz"):
+            a = assets[name]
+            dest = tmp / name
+            log(f"Downloading {name} ({tag})")
+            urllib.request.urlretrieve(a["browser_download_url"], dest)
+            got, want = sha256_file(dest), digest_hex(a.get("digest"))
+            if got != want:
+                raise RuntimeError(f"sha256 mismatch for {name}: {got} != {want}")
+            log(f"  sha256 ok {got[:16]}…")
+            files[name] = dest
+        with tarfile.open(files[P2POOL_ASSET]) as t:
+            t.extractall(tmp / "x", filter="data")
+        with tarfile.open(files["dashboard.tar.gz"]) as t:
+            t.extractall(tmp / "dash", filter="data")
+        new = {b: next((tmp / "x").rglob(b)) for b in ("p2poolv2", "p2poolv2_cli")}
+        static_new = next((tmp / "dash").rglob("dashboard.html")).parent
+
+        systemctl("stop", "p2poolv2", log=log)
+        for b, src in new.items():
+            cur = NODE_DIR / b
+            if cur.exists():
+                shutil.copy2(cur, cur.with_name(b + ".prev"))
+            shutil.copy2(src, cur.with_name(b + ".new"))
+            os.replace(cur.with_name(b + ".new"), cur)
+        changelog = next((tmp / "x").rglob("CHANGELOG.md"), None)
+        if changelog:
+            shutil.copy2(changelog, NODE_DIR / "CHANGELOG.md")
+        shutil.rmtree(NODE_DIR / "static", ignore_errors=True)
+        shutil.copytree(static_new, NODE_DIR / "static")
+        systemctl("start", "p2poolv2", log=log)
+
+        url = api_url(TOML.read_text())
+        log("Waiting for /health …")
+        if wait_healthy(url):
+            log(f"P2Pool updated to {p2pool_installed()}")
+            return
+        log("Not healthy after 60 s, rolling back")
+        systemctl("stop", "p2poolv2", log=log)
+        for b in new:
+            prev = NODE_DIR / (b + ".prev")
+            if prev.exists():
+                os.replace(prev, NODE_DIR / b)
+        systemctl("start", "p2poolv2", log=log)
+        raise RuntimeError("update rolled back; see journal for p2poolv2")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def update_bitcoind(log=print):
+    if not (BTC_SRC / ".git").exists():
+        raise RuntimeError(f"{BTC_SRC} is not a git clone")
+    run(["git", "fetch", "--depth", "1", "origin", BTC_BRANCH], log, cwd=BTC_SRC)
+    rev = out(["git", "-C", BTC_SRC, "rev-parse", "FETCH_HEAD"])
+    if rev == btc_installed_rev():
+        log(f"Bitcoin Core already at {rev[:12]}")
+        return
+    run(["git", "reset", "--hard", "FETCH_HEAD"], log, cwd=BTC_SRC)  # branch is force-pushed on rebase
+    if GENESIS not in (BTC_SRC / "src/kernel/chainparams.cpp").read_text():
+        raise RuntimeError("testnet5 genesis hash changed upstream; refusing to deploy (read the PR first)")
+    # build before stopping anything: a failed build costs no downtime
+    run(["cmake", "-B", "build", "-DWITH_ZMQ=ON", "-DENABLE_IPC=OFF", "-DBUILD_GUI=OFF",
+         "-DBUILD_TESTS=OFF", "-DBUILD_BENCH=OFF", "-DCMAKE_BUILD_TYPE=Release"], log, cwd=BTC_SRC)
+    run(["cmake", "--build", "build", "-j", str(os.cpu_count()), "--target", "bitcoind", "bitcoin-cli"],
+        log, cwd=BTC_SRC)
+
+    systemctl("stop", "p2poolv2", "bitcoind", log=log)
+    prev = BTC_BIN.with_name("bin.prev")
+    if BTC_BIN.exists():
+        shutil.rmtree(prev, ignore_errors=True)
+        BTC_BIN.rename(prev)
+    BTC_BIN.mkdir(parents=True)
+    for b in ("bitcoind", "bitcoin-cli"):
+        shutil.copy2(BTC_SRC / "build/bin" / b, BTC_BIN / b)
+    (BTC_BIN / "REV").write_text(rev + "\n")
+    systemctl("start", "bitcoind", log=log)
+    try:
+        btc_cli("-rpcwait", "-rpcwaittimeout=180", "getblockchaininfo", timeout=200)
+    except Exception as e:
+        log(f"bitcoind did not answer RPC ({e}), rolling back")
+        systemctl("stop", "bitcoind", log=log)
+        if prev.exists():
+            shutil.rmtree(BTC_BIN)
+            prev.rename(BTC_BIN)
+        systemctl("start", "p2poolv2", log=log)
+        raise RuntimeError("bitcoind update rolled back")
+    systemctl("start", "p2poolv2", log=log)
+    log(f"Bitcoin Core updated to {rev[:12]}")
+
+
+def status():
+    s = {u: unit_state(u) for u in UNITS}
+    if s["bitcoind"] == "active":
+        try:
+            bi = btc_cli("getblockchaininfo", timeout=5)
+            s.update(blocks=bi["blocks"], headers=bi["headers"], progress=bi["verificationprogress"],
+                     chain=bi["chain"], btc_peers=int(btc_cli("getconnectioncount", timeout=5)))
+        except Exception as e:
+            s["btc_err"] = str(e)[:120]
+    if s["p2poolv2"] == "active":
+        try:
+            url = api_url(TOML.read_text())
+            ci, peers = http_json(url + "/chain_info"), http_json(url + "/peers")
+            s.update(tip=ci.get("chain_tip_height"),
+                     p2p_peers=len(peers) if isinstance(peers, list) else len(peers.get("peers", [])))
+        except Exception as e:
+            s["p2p_err"] = str(e)[:120]
+    return s
+
+
+CONFIGS = {"p2poolv2": TOML, "bitcoind": BTC_CONF}
+
+
+def save_config(unit, text):
+    """Validate (TOML only), keep a .bak, write atomically. Raises ValueError on bad TOML."""
+    path = CONFIGS[unit]
+    if path.suffix == ".toml":
+        try:
+            tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            raise ValueError(f"Not saved: {e}") from e
+    if path.exists():
+        shutil.copy2(path, path.with_name(path.name + ".bak"))
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def boot_enabled():
+    return all(out(["systemctl", "--user", "is-enabled", u]) == "enabled" for u in UNITS)
+
+
+def selftest():
+    assert ver_tuple("v0.19.1") < ver_tuple("0.20.0") and ver_tuple("1.0.0") > ver_tuple("0.99.9")
+    assert digest_hex("sha256:ab12") == "ab12"
+    try:
+        digest_hex(None); raise SystemExit("digest_hex accepted None")
+    except AssertionError:
+        pass
+    assert api_url('[api]\nhostname = "127.0.0.1"\nport = 46885\n') == "http://127.0.0.1:46885"
+    assert api_url("") == "http://127.0.0.1:46885"
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(b"abc"); f.flush()
+        assert sha256_file(f.name) == hashlib.sha256(b"abc").hexdigest()
+    global CONFIGS
+    real, d = CONFIGS, Path(tempfile.mkdtemp())
+    try:
+        CONFIGS = {"p2poolv2": d / "c.toml"}
+        save_config("p2poolv2", "a = 1\n")
+        save_config("p2poolv2", "a = 2\n")
+        assert (d / "c.toml").read_text() == "a = 2\n" and (d / "c.toml.bak").read_text() == "a = 1\n"
+        try:
+            save_config("p2poolv2", "a = = broken"); raise SystemExit("bad toml was saved")
+        except ValueError:
+            pass
+        assert (d / "c.toml").read_text() == "a = 2\n"
+    finally:
+        CONFIGS = real
+        shutil.rmtree(d)
+    print("selftest ok")
+
+
+def cli(argv):
+    if argv[:1] == ["--selftest"]:
+        return selftest()
+    if argv[:1] == ["update"] and argv[1:2] == ["bitcoind"]:
+        return update_bitcoind()
+    if argv[:1] == ["update"] and argv[1:2] == ["p2pool"]:
+        rel = p2pool_latest()
+        cur = p2pool_installed()
+        print(f"installed {cur}, latest {rel['tag_name']}\n\n{rel.get('body', '')[:3000]}\n")
+        if "--yes" not in argv and input("Install? [y/N] ").lower() != "y":
+            return
+        return update_p2pool(rel)
+    print(__doc__)
+
+
+# ---------- window + tray: ui.py ----------
+
+if __name__ == "__main__":
+    if sys.argv[1:] in ([], ["--hidden"]):
+        import ui
+        ui.run(hidden=bool(sys.argv[1:]))
+    else:
+        cli(sys.argv[1:])
