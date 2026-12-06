@@ -424,7 +424,7 @@ class ServicePanel(QWidget):
         self.active = False
 
     def on_toggle(self):
-        if self.active:
+        if self.toggle.text() == "Stop":  # also "activating" (crash loop waiting to restart)
             units = ("p2poolv2", "bitcoind") if self.unit == "bitcoind" else ("p2poolv2",)
             self.app.run_job(f"Stopping {NAMES[self.unit]}", lambda log: core.systemctl("stop", *units, log=log))
         else:

@@ -5,7 +5,7 @@
   nodectl.py update p2pool|bitcoind [--yes]
   nodectl.py --selftest
 """
-import hashlib, json, os, shutil, subprocess, sys, tarfile, tempfile, threading, time, tomllib, urllib.request
+import hashlib, json, os, shutil, subprocess, sys, tarfile, tempfile, time, tomllib, urllib.request
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
@@ -138,18 +138,38 @@ def update_p2pool(release, log=print):
         new = {b: next((tmp / "x").rglob(b)) for b in ("p2poolv2", "p2poolv2_cli")}
         static_new = next((tmp / "dash").rglob("dashboard.html")).parent
 
+        saved, static, static_prev = [], NODE_DIR / "static", NODE_DIR / "static.prev"
+
+        def restore():  # only what this run saved, never an older .prev
+            for b in saved:
+                if b != "static":
+                    os.replace(NODE_DIR / (b + ".prev"), NODE_DIR / b)
+            if "static" in saved:
+                shutil.rmtree(static, ignore_errors=True)
+                static_prev.rename(static)
+
         systemctl("stop", "p2poolv2", log=log)
-        for b, src in new.items():
-            cur = NODE_DIR / b
-            if cur.exists():
-                shutil.copy2(cur, cur.with_name(b + ".prev"))
-            shutil.copy2(src, cur.with_name(b + ".new"))
-            os.replace(cur.with_name(b + ".new"), cur)
-        changelog = next((tmp / "x").rglob("CHANGELOG.md"), None)
-        if changelog:
-            shutil.copy2(changelog, NODE_DIR / "CHANGELOG.md")
-        shutil.rmtree(NODE_DIR / "static", ignore_errors=True)
-        shutil.copytree(static_new, NODE_DIR / "static")
+        try:
+            for b, src in new.items():
+                cur = NODE_DIR / b
+                if cur.exists():
+                    shutil.copy2(cur, cur.with_name(b + ".prev"))
+                    saved.append(b)
+                shutil.copy2(src, cur.with_name(b + ".new"))
+                os.replace(cur.with_name(b + ".new"), cur)
+            if static.exists():
+                shutil.rmtree(static_prev, ignore_errors=True)
+                static.rename(static_prev)
+                saved.append("static")
+            shutil.copytree(static_new, static)
+            changelog = next((tmp / "x").rglob("CHANGELOG.md"), None)
+            if changelog:
+                shutil.copy2(changelog, NODE_DIR / "CHANGELOG.md")
+        except Exception:
+            log("Install failed, putting the old version back")
+            restore()
+            systemctl("start", "p2poolv2", log=log)
+            raise
         systemctl("start", "p2poolv2", log=log)
 
         url = api_url(TOML.read_text())
@@ -159,10 +179,7 @@ def update_p2pool(release, log=print):
             return
         log("Not healthy after 60 s, rolling back")
         systemctl("stop", "p2poolv2", log=log)
-        for b in new:
-            prev = NODE_DIR / (b + ".prev")
-            if prev.exists():
-                os.replace(prev, NODE_DIR / b)
+        restore()
         systemctl("start", "p2poolv2", log=log)
         raise RuntimeError("update rolled back; see journal for p2poolv2")
     finally:
@@ -186,24 +203,35 @@ def update_bitcoind(log=print):
     run(["cmake", "--build", "build", "-j", str(os.cpu_count()), "--target", "bitcoind", "bitcoin-cli"],
         log, cwd=BTC_SRC)
 
+    prev, moved = BTC_BIN.with_name("bin.prev"), False
+
+    def restore():  # only if this run moved the old build aside
+        if moved:
+            shutil.rmtree(BTC_BIN, ignore_errors=True)
+            prev.rename(BTC_BIN)
+
     systemctl("stop", "p2poolv2", "bitcoind", log=log)
-    prev = BTC_BIN.with_name("bin.prev")
-    if BTC_BIN.exists():
-        shutil.rmtree(prev, ignore_errors=True)
-        BTC_BIN.rename(prev)
-    BTC_BIN.mkdir(parents=True)
-    for b in ("bitcoind", "bitcoin-cli"):
-        shutil.copy2(BTC_SRC / "build/bin" / b, BTC_BIN / b)
-    (BTC_BIN / "REV").write_text(rev + "\n")
+    try:
+        if BTC_BIN.exists():
+            shutil.rmtree(prev, ignore_errors=True)
+            BTC_BIN.rename(prev)
+            moved = True
+        BTC_BIN.mkdir(parents=True)
+        for b in ("bitcoind", "bitcoin-cli"):
+            shutil.copy2(BTC_SRC / "build/bin" / b, BTC_BIN / b)
+        (BTC_BIN / "REV").write_text(rev + "\n")
+    except Exception:
+        log("Install failed, putting the old build back")
+        restore()
+        systemctl("start", "p2poolv2", log=log)
+        raise
     systemctl("start", "bitcoind", log=log)
     try:
         btc_cli("-rpcwait", "-rpcwaittimeout=180", "getblockchaininfo", timeout=200)
     except Exception as e:
         log(f"bitcoind did not answer RPC ({e}), rolling back")
         systemctl("stop", "bitcoind", log=log)
-        if prev.exists():
-            shutil.rmtree(BTC_BIN)
-            prev.rename(BTC_BIN)
+        restore()
         systemctl("start", "p2poolv2", log=log)
         raise RuntimeError("bitcoind update rolled back")
     systemctl("start", "p2poolv2", log=log)
@@ -279,7 +307,55 @@ def selftest():
     finally:
         CONFIGS = real
         shutil.rmtree(d)
+    _test_p2pool_rollback()
     print("selftest ok")
+
+
+def _test_p2pool_rollback():
+    """Health check fails, then the swap itself fails: both must leave the old files in place."""
+    g = globals()
+    real = {k: g[k] for k in ("NODE_DIR", "TOML", "systemctl", "wait_healthy")}
+    d = Path(tempfile.mkdtemp())
+    try:
+        node, src = d / "node", d / "src"
+        (node / "static").mkdir(parents=True)
+        (src / "pkg").mkdir(parents=True)
+        (src / "static").mkdir()
+        for b in ("p2poolv2", "p2poolv2_cli"):
+            (node / b).write_text("old")
+            (src / "pkg" / b).write_text("new")
+        (node / "static/dashboard.html").write_text("old")
+        (src / "static/dashboard.html").write_text("new")
+        (node / "p2poolv2.toml").write_text("")
+        with tarfile.open(d / P2POOL_ASSET, "w:xz") as t:
+            t.add(src / "pkg", "pkg")
+        with tarfile.open(d / "dashboard.tar.gz", "w:gz") as t:
+            t.add(src / "static", "static")
+        rel = {"tag_name": "v9.9.9", "assets": [
+            {"name": n, "browser_download_url": (d / n).as_uri(), "digest": "sha256:" + sha256_file(d / n)}
+            for n in (P2POOL_ASSET, "dashboard.tar.gz")]}
+        g.update(NODE_DIR=node, TOML=node / "p2poolv2.toml", systemctl=lambda *a, **k: None,
+                 wait_healthy=lambda *a, **k: False)
+        old = lambda: [(node / f).read_text() for f in ("p2poolv2", "p2poolv2_cli", "static/dashboard.html")]
+
+        try:
+            update_p2pool(rel, log=lambda *_: None); raise SystemExit("unhealthy update not rolled back")
+        except RuntimeError:
+            pass
+        assert old() == ["old"] * 3, old()
+
+        real_copytree = shutil.copytree
+        shutil.copytree = lambda *a, **k: (_ for _ in ()).throw(OSError("disk full"))
+        try:
+            update_p2pool(rel, log=lambda *_: None); raise SystemExit("failed swap not reported")
+        except OSError:
+            pass
+        finally:
+            shutil.copytree = real_copytree
+        assert old() == ["old"] * 3, old()
+    finally:
+        g.update(real)
+        shutil.rmtree(d)
 
 
 def cli(argv):
