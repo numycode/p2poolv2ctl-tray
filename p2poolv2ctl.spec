@@ -1,7 +1,7 @@
 %global app_id io.github.numycode.p2poolv2ctl
 
 Name:           p2poolv2ctl
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Tray app to run and update a testnet5 P2Poolv2 node and Bitcoin Core
 License:        MIT AND OFL-1.1
@@ -61,5 +61,8 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/%{app_id}.meta
 %{_metainfodir}/%{app_id}.metainfo.xml
 
 %changelog
+* Mon Dec 07 2026 numycode - 0.1.1-1
+- Centre the title beside the logo when both nodes are running
+
 * Sun Dec 06 2026 numycode - 0.1.0-1
 - First packaged release: first-run setup, Tools tab for p2poolv2_cli

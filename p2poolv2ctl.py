@@ -13,7 +13,7 @@ import hashlib, json, os, platform, re, secrets, shutil, sqlite3, subprocess, sy
 import tomllib, urllib.request
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 APP_ID = "io.github.numycode.p2poolv2ctl"
 CONF_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "p2poolv2ctl"

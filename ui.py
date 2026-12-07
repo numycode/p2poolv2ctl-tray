@@ -378,6 +378,12 @@ def rule():
     return f
 
 
+class Subtitle(QLabel):
+    def setText(self, text):  # hidden while empty, so the title alone centres beside the mark
+        super().setText(text)
+        self.setVisible(bool(text))
+
+
 class Mark(QWidget):
     def __init__(self):
         super().__init__()
@@ -549,7 +555,8 @@ class Window(QWidget):
         titles = QVBoxLayout()
         titles.setSpacing(1)
         titles.addWidget(label("p2poolv2ctl", "title"))
-        self.sub = label("Checking your nodes…", "sub")
+        self.sub = Subtitle("Checking your nodes…")
+        self.sub.setObjectName("sub")
         titles.addWidget(self.sub)
         head.addLayout(titles)
         head.addStretch()
