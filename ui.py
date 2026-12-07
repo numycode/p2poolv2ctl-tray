@@ -1,4 +1,4 @@
-"""P2Pool Node: frosted-glass window + tray icon. Started by nodectl.py with no arguments."""
+"""p2poolv2ctl: frosted-glass window + tray icon. Started by p2poolv2ctl.py with no arguments."""
 import ctypes, html, math, os, re, socket, subprocess, sys, threading, time, tomllib, webbrowser
 from pathlib import Path
 
@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QFrame, QG
                                QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
                                QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
 
-import nodectl as core
+import p2poolv2ctl as core
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 ORANGE, RED, AMBER = "#F7931A", "#FF6B5B", "#F5C26B"
@@ -499,7 +499,7 @@ class Window(QWidget):
         self.app = app
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setWindowFlag(Qt.FramelessWindowHint)
-        self.setWindowTitle("P2Pool Node")
+        self.setWindowTitle("p2poolv2ctl")
         self.setFocusPolicy(Qt.ClickFocus)
         self.setFixedSize(880, 600)
         self.blurred = False
@@ -514,7 +514,7 @@ class Window(QWidget):
         head.addWidget(self.mark)
         titles = QVBoxLayout()
         titles.setSpacing(1)
-        titles.addWidget(label("P2Pool Node", "title"))
+        titles.addWidget(label("p2poolv2ctl", "title"))
         self.sub = label("Checking your nodes…", "sub")
         titles.addWidget(self.sub)
         head.addLayout(titles)
@@ -781,14 +781,14 @@ class App:
 
         self.win = Window(self)
         self.tray = QSystemTrayIcon(mark_icon((False, False)))
-        self.tray.setToolTip("P2Pool Node")
+        self.tray.setToolTip("p2poolv2ctl")
         menu = QMenu()
         self.m_btc = menu.addAction("Bitcoin Core")
         self.m_p2p = menu.addAction("P2Pool")
         self.m_btc.setEnabled(False)
         self.m_p2p.setEnabled(False)
         menu.addSeparator()
-        for text, fn in (("Open P2Pool Node", self.show_window),
+        for text, fn in (("Open p2poolv2ctl", self.show_window),
                          ("Start both nodes", lambda: self.run_job("Starting both nodes",
                                                                    lambda log: core.systemctl("start", "p2poolv2", log=log))),
                          ("Stop both nodes", lambda: self.run_job("Stopping both nodes",
@@ -797,7 +797,7 @@ class App:
             a.triggered.connect(fn)
             menu.addAction(a)
         menu.addSeparator()
-        q = QAction("Quit P2Pool Node", menu)
+        q = QAction("Quit p2poolv2ctl", menu)
         q.triggered.connect(qapp.quit)
         menu.addAction(q)
         self.menu = menu
@@ -938,7 +938,7 @@ class App:
         new = set(ups) - had
         if new:
             self.tray.showMessage("Update available",
-                                  " and ".join(NAMES[u] for u in new) + " can be updated. Open P2Pool Node to install.",
+                                  " and ".join(NAMES[u] for u in new) + " can be updated. Open p2poolv2ctl to install.",
                                   mark_icon(self.lit()), 8000)
 
     def render_banners(self):
@@ -1021,7 +1021,7 @@ class App:
         self.win.sub.setText(msg if not ok else f"{msg}: done")
         self.win.on_modified(self.win.editor.document().isModified())
         if not self.win.isVisible() or not ok:
-            self.tray.showMessage("P2Pool Node", msg if not ok else f"{msg}: done", mark_icon(self.lit()), 6000)
+            self.tray.showMessage("p2poolv2ctl", msg if not ok else f"{msg}: done", mark_icon(self.lit()), 6000)
         self.poll()
         if was.startswith("Installing"):
             self.check_versions()
@@ -1056,12 +1056,12 @@ class App:
 
 def run(hidden=False):
     qapp = QApplication(sys.argv)
-    qapp.setApplicationName("P2Pool Node")
-    qapp.setDesktopFileName("p2pool-node")
+    qapp.setApplicationName("p2poolv2ctl")
+    qapp.setDesktopFileName("p2poolv2ctl")
     qapp.setWindowIcon(QIcon(str(ASSETS / "mark.svg")))
     qapp.setQuitOnLastWindowClosed(False)
 
-    name = f"p2pool-node-{os.getuid()}"
+    name = f"p2poolv2ctl-{os.getuid()}"
     sock = QLocalSocket()
     sock.connectToServer(name)
     if sock.waitForConnected(300):  # already running: bring that window up instead

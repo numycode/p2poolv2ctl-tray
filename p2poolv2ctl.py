@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Tray app + CLI to run and update a testnet5 bitcoind and p2poolv2 node.
 
-  nodectl.py [--hidden]          window + tray icon (--hidden: tray only, used at login)
-  nodectl.py update p2pool|bitcoind [--yes]
-  nodectl.py --selftest
+  p2poolv2ctl.py [--hidden]          window + tray icon (--hidden: tray only, used at login)
+  p2poolv2ctl.py update p2pool|bitcoind [--yes]
+  p2poolv2ctl.py --selftest
 """
 import hashlib, json, os, shutil, subprocess, sys, tarfile, tempfile, time, tomllib, urllib.request
 from pathlib import Path
@@ -51,7 +51,7 @@ def api_url(toml_text):
 
 
 def http_json(url, timeout=5):
-    req = urllib.request.Request(url, headers={"User-Agent": "nodectl"})
+    req = urllib.request.Request(url, headers={"User-Agent": "p2poolv2ctl"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
 

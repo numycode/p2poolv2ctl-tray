@@ -13,13 +13,13 @@ A KDE tray app for running a testnet5 [P2Poolv2](https://github.com/p2poolv2/p2p
 Needs Python 3.11+, PySide6 (system package, so it links the same Qt as KDE), and KDE Plasma for the window blur.
 
 ```sh
-python3 nodectl.py            # window + tray
-python3 nodectl.py --hidden   # tray only (for autostart)
-python3 nodectl.py update p2pool|bitcoind
-python3 nodectl.py --selftest
+python3 p2poolv2ctl.py            # window + tray
+python3 p2poolv2ctl.py --hidden   # tray only (for autostart)
+python3 p2poolv2ctl.py update p2pool|bitcoind
+python3 p2poolv2ctl.py --selftest
 ```
 
-Paths are set at the top of `nodectl.py`. It expects to sit next to the `p2poolv2_node-*` folder and a `bitcoin-t5` git clone.
+Paths are set at the top of `p2poolv2ctl.py`. It expects to sit next to the `p2poolv2_node-*` folder and a `bitcoin-t5` git clone.
 
 ## Credits
 
