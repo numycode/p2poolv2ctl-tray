@@ -106,6 +106,8 @@ These protect a running mining node. Keep each of them when you refactor:
 - **Styling** lives in `qss()` and is applied to the window only, not the app. Dialogs (`QMessageBox`) stay native Breeze. `QMenu` inside the window has an explicit solid style, because the window's `background: transparent` would otherwise leak into menus.
 - **Motion** responds to something the user did or the nodes did: sliding tab `Pill`, page `rise_in`, `StatusDot` colour fade and pulse, `flash` on a new block or share, banner `reveal`, logo pulse during installs. All durations go through `ms()`, which scales by KDE's `AnimationDurationFactor` (0 turns animations off). Don't add ambient or looping decoration.
 - Focus rings are for keyboard users only: `button()` sets `Qt.TabFocus`.
+- **Header:** logo `Mark` (46 px), then the title over the subtitle `self.sub`, a `Subtitle` label that hides itself while empty. With both nodes running the subtitle says nothing ("all good says nothing"), and the empty label used to keep its line, so the title sat above the logo's centre (fixed in 0.1.1). Any new status line that can be empty should hide the same way.
+- **Checking alignment:** render offscreen, crop the region with `win.grab(QRect(...))`, scale it 2-3x, and measure the ink box of each element by pixel lightness against the background. Centres should match to within a descender ("p" in p2poolv2ctl pulls the ink box ~4 px low).
 
 ## Packaging and releases
 
@@ -123,7 +125,29 @@ These protect a running mining node. Keep each of them when you refactor:
 - Keep `p2poolv2ctl.py` free of Qt imports, so the CLI and self-test run headless.
 - Comments explain *why* in one line. A known limit gets `# shortcut: <limit>, <when to upgrade>`.
 - Run `--selftest` and an offscreen render before committing UI changes. For popup or blur behaviour, check on the real Wayland session.
-- Commits: imperative subject, body explains why. Don't push or merge unless asked.
+- Commits: imperative subject, body explains why, ending with a `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` trailer. Commit, push, tag or release only when the user asks.
+- Keep the user's email and other personal details out of commits, docs and requests to outside services. Author email is the GitHub no-reply address. The repo is public: check a diff for secrets (RPC passwords, the COPR webhook URL, tokens, LAN IPs) before every push.
+
+## Machine layout and project state
+
+The original machine keeps everything in `~/Downloads/p2poolv2ctl/`:
+
+```
+p2poolv2ctl-tray/                           this repo (development checkout)
+p2poolv2_node-x86_64-unknown-linux-gnu/     NODE_DIR: P2Poolv2 binaries, p2poolv2.toml, store.db
+bitcoin-t5/                                 BTC_SRC: the testnet5 Bitcoin Core checkout the updater builds
+bitcoin-2026-07-t5-draft/                   older copy of the same branch, not used by the app
+peer_data.py, peer_logs.db                  someone else's peer data script and its database (not ours, see above)
+```
+
+Bitcoin Core binaries are in `~/.local/opt/bitcoin-t5/bin`, chain data in `~/.bitcoin`, units in `~/.config/systemd/user/`. All of this predates packaging and is wired up through `paths.toml`.
+
+State as of 2026-12-07:
+- Released 0.1.0 (first packaged release) and 0.1.1 (header centring). Both built green on all six COPR chroots. The machine runs the installed 0.1.1 package from COPR, with autostart `~/.config/autostart/io.github.numycode.p2poolv2ctl.desktop`. The old hand-made menu entry, icon and autostart file are removed.
+- Verified: an RPM built and installed in a clean `fedora:45` container, and `setup <address>` as a fresh user there downloaded and verified P2Poolv2, built Bitcoin Core, and wrote configs and units, stopping at `systemctl --user` as a container must.
+- Not verified: a complete first run, including starting the services, on a fresh real account. It needs the running nodes stopped first, because the ports clash.
+- Open question: the logo (`assets/mark.svg`, also the app icon) is p2poolv2.org's, and its licence for redistribution isn't stated. Ask the P2Poolv2 project, or replace the icon, before anyone packages this further.
+- History: no config file or RPC password has ever been committed (checked before the repo went public).
 
 ## Domain notes
 
