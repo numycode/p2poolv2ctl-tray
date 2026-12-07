@@ -2,28 +2,52 @@
 """Tray app + CLI to run and update a testnet5 bitcoind and p2poolv2 node.
 
   p2poolv2ctl.py [--hidden]          window + tray icon (--hidden: tray only, used at login)
+  p2poolv2ctl.py setup <payout address>   first run: download, build and configure both nodes
   p2poolv2ctl.py update p2pool|bitcoind [--yes]
-  p2poolv2ctl.py --selftest
+  p2poolv2ctl.py --selftest | --version
+
+Paths come from ~/.config/p2poolv2ctl/paths.toml (keys: node_dir, btc_src, btc_bin, btc_conf, peer_script);
+anything not set there lives under ~/.local/share/p2poolv2ctl.
 """
-import hashlib, json, os, shutil, sqlite3, subprocess, sys, tarfile, tempfile, time, tomllib, urllib.request
+import hashlib, json, os, platform, re, secrets, shutil, sqlite3, subprocess, sys, tarfile, tempfile, time
+import tomllib, urllib.request
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parent.parent
-NODE_DIR = BASE / "p2poolv2_node-x86_64-unknown-linux-gnu"
+__version__ = "0.1.0"
+APP_ID = "io.github.numycode.p2poolv2ctl"
+CONF_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "p2poolv2ctl"
+PATHS_FILE = CONF_HOME / "p2poolv2ctl/paths.toml"
+UNIT_DIR = CONF_HOME / "systemd/user"
+AUTOSTART = CONF_HOME / "autostart" / f"{APP_ID}.desktop"
+LEGACY_AUTOSTART = CONF_HOME / "autostart/p2poolv2ctl.desktop"  # hand-made before packaging
+
+
+def load_paths(file=PATHS_FILE):
+    p = {"node_dir": DATA_DIR / "p2poolv2", "btc_src": DATA_DIR / "bitcoin-src", "btc_bin": DATA_DIR / "bitcoin/bin",
+         "btc_conf": Path.home() / ".bitcoin/bitcoin.conf", "peer_script": None}
+    if Path(file).exists():
+        for k, v in tomllib.loads(Path(file).read_text()).items():
+            if k not in p:
+                raise SystemExit(f"{file}: unknown key {k!r} (known: {', '.join(p)})")
+            p[k] = Path(v).expanduser()
+    return p
+
+
+_paths = load_paths()
+NODE_DIR, BTC_SRC, BTC_BIN, BTC_CONF = (_paths[k] for k in ("node_dir", "btc_src", "btc_bin", "btc_conf"))
 TOML = NODE_DIR / "p2poolv2.toml"
-BTC_SRC = BASE / "bitcoin-t5"
-BTC_BIN = Path.home() / ".local/opt/bitcoin-t5/bin"
-BTC_CONF = Path.home() / ".bitcoin/bitcoin.conf"
 BTC_REPO, BTC_BRANCH = "https://github.com/fjahr/bitcoin.git", "2026-07-t5-draft"
 GENESIS = "00000000000008c1637e7d3252dc1c333d4546fd6fff6a474b200d674a91d497"
 GH_LATEST = "https://api.github.com/repos/p2poolv2/p2poolv2/releases/latest"
-P2POOL_ASSET = "p2poolv2_node-x86_64-unknown-linux-gnu.tar.xz"
+ARCH = {"aarch64": "aarch64", "arm64": "aarch64"}.get(platform.machine(), "x86_64")  # the two Linux release builds
+P2POOL_ASSET = f"p2poolv2_node-{ARCH}-unknown-linux-gnu.tar.xz"
 UNITS = ("bitcoind", "p2poolv2")
-# opt-in data collection script (written by someone else; lives next to the repo, not in it)
-PEER_SCRIPT = BASE / "peer_data.py"
-PEER_DB = BASE / "peer_logs.db"
+# opt-in data collection script, only offered when paths.toml names one (someone else's code, not shipped)
+PEER_SCRIPT = _paths["peer_script"]
+PEER_DB = PEER_SCRIPT.parent / "peer_logs.db" if PEER_SCRIPT else None
 PEER_UNIT = "peer-data"
-PEER_UNIT_FILE = Path.home() / ".config/systemd/user" / f"{PEER_UNIT}.service"
+PEER_UNIT_FILE = UNIT_DIR / f"{PEER_UNIT}.service"
 
 
 # ---------- core (no Qt) ----------
@@ -123,30 +147,35 @@ def wait_healthy(url, secs=60):
     return False
 
 
-def update_p2pool(release, log=print):
+def fetch_release(release, tmp, log=print):
+    """Download and sha256-verify a release into tmp. Returns ({binary: path}, static dir, CHANGELOG or None)."""
     tag = release["tag_name"]
     assets = {a["name"]: a for a in release["assets"]}
+    files = {}
+    for name in (P2POOL_ASSET, "dashboard.tar.gz"):
+        a = assets[name]
+        dest = tmp / name
+        log(f"Downloading {name} ({tag})")
+        req = urllib.request.Request(a["browser_download_url"], headers={"User-Agent": "p2poolv2ctl"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:  # timeout: a stall must not hang the job
+            shutil.copyfileobj(r, f)
+        got, want = sha256_file(dest), digest_hex(a.get("digest"))
+        if got != want:
+            raise RuntimeError(f"sha256 mismatch for {name}: {got} != {want}")
+        log(f"  sha256 ok {got[:16]}…")
+        files[name] = dest
+    with tarfile.open(files[P2POOL_ASSET]) as t:
+        t.extractall(tmp / "x", filter="data")
+    with tarfile.open(files["dashboard.tar.gz"]) as t:
+        t.extractall(tmp / "dash", filter="data")
+    new = {b: next((tmp / "x").rglob(b)) for b in ("p2poolv2", "p2poolv2_cli")}
+    return new, next((tmp / "dash").rglob("dashboard.html")).parent, next((tmp / "x").rglob("CHANGELOG.md"), None)
+
+
+def update_p2pool(release, log=print):
     tmp = Path(tempfile.mkdtemp(prefix="p2pool-upd-"))
     try:
-        files = {}
-        for name in (P2POOL_ASSET, "dashboard.tar.gz"):
-            a = assets[name]
-            dest = tmp / name
-            log(f"Downloading {name} ({tag})")
-            req = urllib.request.Request(a["browser_download_url"], headers={"User-Agent": "p2poolv2ctl"})
-            with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:  # timeout: a stall must not hang the job
-                shutil.copyfileobj(r, f)
-            got, want = sha256_file(dest), digest_hex(a.get("digest"))
-            if got != want:
-                raise RuntimeError(f"sha256 mismatch for {name}: {got} != {want}")
-            log(f"  sha256 ok {got[:16]}…")
-            files[name] = dest
-        with tarfile.open(files[P2POOL_ASSET]) as t:
-            t.extractall(tmp / "x", filter="data")
-        with tarfile.open(files["dashboard.tar.gz"]) as t:
-            t.extractall(tmp / "dash", filter="data")
-        new = {b: next((tmp / "x").rglob(b)) for b in ("p2poolv2", "p2poolv2_cli")}
-        static_new = next((tmp / "dash").rglob("dashboard.html")).parent
+        new, static_new, changelog = fetch_release(release, tmp, log)
 
         saved, static, static_prev = [], NODE_DIR / "static", NODE_DIR / "static.prev"
 
@@ -172,7 +201,6 @@ def update_p2pool(release, log=print):
                 static.rename(static_prev)
                 saved.append("static")
             shutil.copytree(static_new, static)
-            changelog = next((tmp / "x").rglob("CHANGELOG.md"), None)
             if changelog:
                 shutil.copy2(changelog, NODE_DIR / "CHANGELOG.md")
         except Exception:
@@ -196,15 +224,19 @@ def update_p2pool(release, log=print):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def update_bitcoind(log=print):
+def build_bitcoind(log=print, skip_rev=None):
+    """Clone or fetch the testnet5 branch and build it. Returns the built commit, or None if it equals skip_rev."""
     if not (BTC_SRC / ".git").exists():
-        raise RuntimeError(f"{BTC_SRC} is not a git clone")
-    run(["git", "fetch", "--depth", "1", "origin", BTC_BRANCH], log, cwd=BTC_SRC)
-    rev = out(["git", "-C", BTC_SRC, "rev-parse", "FETCH_HEAD"])
-    if rev == btc_installed_rev():
-        log(f"Bitcoin Core already at {rev[:12]}")
-        return
-    run(["git", "reset", "--hard", "FETCH_HEAD"], log, cwd=BTC_SRC)  # branch is force-pushed on rebase
+        if BTC_SRC.exists() and any(BTC_SRC.iterdir()):
+            raise RuntimeError(f"{BTC_SRC} exists but is not a git clone")
+        run(["git", "clone", "--depth", "1", "--branch", BTC_BRANCH, BTC_REPO, str(BTC_SRC)], log)
+        rev = out(["git", "-C", BTC_SRC, "rev-parse", "HEAD"])
+    else:
+        run(["git", "fetch", "--depth", "1", "origin", BTC_BRANCH], log, cwd=BTC_SRC)
+        rev = out(["git", "-C", BTC_SRC, "rev-parse", "FETCH_HEAD"])
+        if rev == skip_rev:
+            return None
+        run(["git", "reset", "--hard", "FETCH_HEAD"], log, cwd=BTC_SRC)  # branch is force-pushed on rebase
     if GENESIS not in (BTC_SRC / "src/kernel/chainparams.cpp").read_text():
         raise RuntimeError("testnet5 genesis hash changed upstream; refusing to deploy (read the PR first)")
     # build before stopping anything: a failed build costs no downtime
@@ -212,6 +244,21 @@ def update_bitcoind(log=print):
          "-DBUILD_TESTS=OFF", "-DBUILD_BENCH=OFF", "-DCMAKE_BUILD_TYPE=Release"], log, cwd=BTC_SRC)
     run(["cmake", "--build", "build", "-j", str(os.cpu_count()), "--target", "bitcoind", "bitcoin-cli"],
         log, cwd=BTC_SRC)
+    return rev
+
+
+def install_bitcoin_bins(rev):
+    BTC_BIN.mkdir(parents=True, exist_ok=True)
+    for b in ("bitcoind", "bitcoin-cli"):
+        shutil.copy2(BTC_SRC / "build/bin" / b, BTC_BIN / b)
+    (BTC_BIN / "REV").write_text(rev + "\n")
+
+
+def update_bitcoind(log=print):
+    rev = build_bitcoind(log, skip_rev=btc_installed_rev())
+    if rev is None:
+        log(f"Bitcoin Core already at {btc_installed_rev()[:12]}")
+        return
 
     prev, moved = BTC_BIN.with_name("bin.prev"), False
 
@@ -226,10 +273,7 @@ def update_bitcoind(log=print):
             shutil.rmtree(prev, ignore_errors=True)
             BTC_BIN.rename(prev)
             moved = True
-        BTC_BIN.mkdir(parents=True)
-        for b in ("bitcoind", "bitcoin-cli"):
-            shutil.copy2(BTC_SRC / "build/bin" / b, BTC_BIN / b)
-        (BTC_BIN / "REV").write_text(rev + "\n")
+        install_bitcoin_bins(rev)
     except Exception:
         log("Install failed, putting the old build back")
         restore()
@@ -311,8 +355,8 @@ WantedBy=p2poolv2.service
 
 def set_peer_data(on, log=print):
     if on:
-        if not PEER_SCRIPT.exists():
-            raise RuntimeError(f"{PEER_SCRIPT.name} is not in {PEER_SCRIPT.parent}")
+        if not (PEER_SCRIPT and PEER_SCRIPT.exists()):
+            raise RuntimeError(f"No peer data script: set peer_script in {PATHS_FILE}")
         PEER_UNIT_FILE.write_text(peer_unit_text())
         systemctl("daemon-reload", log=log)
         systemctl("enable", "--now", PEER_UNIT, log=log)
@@ -323,7 +367,7 @@ def set_peer_data(on, log=print):
 def peer_status():
     s = {"peer_enabled": out(["systemctl", "--user", "is-enabled", PEER_UNIT]) == "enabled",
          PEER_UNIT: unit_state(PEER_UNIT)}
-    if PEER_DB.exists():
+    if PEER_DB and PEER_DB.exists():
         try:
             with sqlite3.connect(f"{PEER_DB.as_uri()}?mode=ro", uri=True, timeout=1) as db:
                 s["peer_records"], s["peer_last"] = db.execute("SELECT COUNT(*), MAX(time) FROM peer_logs").fetchone()
@@ -334,6 +378,236 @@ def peer_status():
 
 def boot_enabled():
     return all(out(["systemctl", "--user", "is-enabled", u]) == "enabled" for u in UNITS)
+
+
+def set_boot(on, log=print):
+    systemctl("enable" if on else "disable", *UNITS, log=log)
+    if on:  # user services only start at boot, before login, with lingering on
+        try:
+            run(["loginctl", "enable-linger"], log)
+        except Exception as e:
+            log(f"Could not turn on lingering ({e}); the nodes will start when you log in instead")
+
+
+def autostart_enabled():
+    return AUTOSTART.exists() or LEGACY_AUTOSTART.exists()
+
+
+def set_autostart(on):
+    LEGACY_AUTOSTART.unlink(missing_ok=True)
+    if not on:
+        return AUTOSTART.unlink(missing_ok=True)
+    AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
+    # Exec points at this very install, whether packaged or a git checkout
+    cmd = " ".join(f'"{a}"' if " " in a else a for a in (sys.executable, str(Path(__file__).resolve()), "--hidden"))
+    AUTOSTART.write_text(f"[Desktop Entry]\nType=Application\nName=p2poolv2ctl\nComment=Tray icon for your nodes\n"
+                         f"Exec={cmd}\nIcon={APP_ID}\nNoDisplay=true\nX-KDE-autostart-phase=2\n")
+
+
+# ---------- first-run setup ----------
+
+BUILD_TOOLS = ("git", "cmake", "g++", "make")
+BUILD_DEPS = "git cmake gcc-c++ make boost-devel libevent-devel zeromq-devel sqlite-devel"
+RPC_PORT, ZMQ_PORT, API_PORT = 38333, 28332, 46885
+
+
+def bitcoind_unit_text():
+    return f"""[Unit]
+Description=Bitcoin Core (testnet5)
+
+[Service]
+ExecStart="{BTC_BIN / 'bitcoind'}" "-conf={BTC_CONF}"
+# a clean shutdown flushes the chainstate
+TimeoutStopSec=600
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def p2poolv2_unit_text():
+    return f"""[Unit]
+Description=P2Poolv2 node (testnet5)
+Requires=bitcoind.service
+After=bitcoind.service
+
+[Service]
+WorkingDirectory={NODE_DIR}
+Environment="P2POOL_STATIC_DIR={NODE_DIR / 'static'}"
+ExecStart="{NODE_DIR / 'p2poolv2'}" --config p2poolv2.toml
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def bitcoin_conf_text(user, password):
+    return f"""# written by p2poolv2ctl setup
+testnet5=1
+[testnet5]
+prune=550
+server=1
+rpcbind=127.0.0.1
+rpcport={RPC_PORT}
+rpcuser={user}
+rpcpassword={password}
+zmqpubhashblock=tcp://127.0.0.1:{ZMQ_PORT}
+addnode=lapis.erisian.com.au:18353
+blockreservedweight=104000
+"""
+
+
+def p2pool_toml_text(user, password, address):
+    q = json.dumps  # TOML basic strings share JSON's escaping
+    return f"""# written by p2poolv2ctl setup, from the release's config.sample.toml
+[network]
+listen_address = "/ip4/0.0.0.0/tcp/46884"
+max_pending_incoming = 10
+max_pending_outgoing = 10
+max_established_incoming = 50
+max_established_outgoing = 50
+max_established_per_peer = 2
+max_workbase_per_second = 10
+max_userworkbase_per_second = 10
+max_miningshare_per_second = 100
+max_inventory_per_second = 100
+max_transaction_per_second = 100
+max_requests_per_second = 100
+dial_timeout_secs = 30
+
+[store]
+path = "./store.db"
+pplns_ttl_days = 7
+
+[stratum]
+hostname = "0.0.0.0"
+port = 3333
+start_difficulty = 10000
+minimum_difficulty = 100
+solo_address = {q(address)}
+bootstrap_address = {q(address)}
+zmqpubhashblock = "tcp://127.0.0.1:{ZMQ_PORT}"
+network = "testnet5"
+version_mask = "1fffe000"
+pool_signature = "P2Poolv2"
+
+[bitcoinrpc]
+url = "http://127.0.0.1:{RPC_PORT}"
+username = {q(user)}
+password = {q(password)}
+
+[logging]
+file = "./logs/p2pool.log"
+console = true
+level = "info"
+stats_dir = "./logs/stats"
+
+[api]
+hostname = "127.0.0.1"
+port = {API_PORT}
+"""
+
+
+def write_private(path, text):
+    """Create path with mode 0600; never overwrites (raises FileExistsError)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(text)
+
+
+def rpc_creds(conf_text):
+    """rpcuser/rpcpassword from bitcoin.conf, top level or [testnet5]; (None, None) if missing."""
+    vals, section = {}, ""
+    for line in conf_text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line.startswith("["):
+            section = line.strip("[]")
+        elif "=" in line and section in ("", "testnet5"):
+            k, v = (x.strip() for x in line.split("=", 1))
+            if section or k not in vals:  # a [testnet5] value beats a top-level one
+                vals[k] = v
+    return vals.get("rpcuser"), vals.get("rpcpassword")
+
+
+def setup_needed():
+    return not ((NODE_DIR / "p2poolv2").exists() and (BTC_BIN / "bitcoind").exists()
+                and all((UNIT_DIR / f"{u}.service").exists() for u in UNITS))
+
+
+def setup(address, log=print):
+    """First run. Every step is skipped when already done, so a failed setup can simply run again."""
+    address = address.strip()
+    if not TOML.exists() and not re.fullmatch(r"[A-Za-z0-9]{20,100}", address):
+        raise ValueError("Enter the testnet address your mining rewards should go to (it starts with tb1).")
+    if not (BTC_BIN / "bitcoind").exists():
+        missing = [t for t in BUILD_TOOLS if not shutil.which(t)]
+        if missing:
+            raise RuntimeError(f"Missing {', '.join(missing)}. Install the build tools first:\n  sudo dnf install {BUILD_DEPS}")
+
+    log("1/4  Configuration")
+    if BTC_CONF.exists():
+        text = BTC_CONF.read_text()
+        if "testnet5" not in text:
+            raise RuntimeError(f"{BTC_CONF} has no testnet5 settings. Add these lines to it, then run setup again:\n\n"
+                               + bitcoin_conf_text("p2poolv2ctl", "choose-a-password"))
+        user, password = rpc_creds(text)
+        log(f"  keeping {BTC_CONF}")
+    else:
+        user, password = "p2poolv2ctl", secrets.token_urlsafe(24)
+        write_private(BTC_CONF, bitcoin_conf_text(user, password))
+        log(f"  wrote {BTC_CONF}")
+    if TOML.exists():
+        log(f"  keeping {TOML}")
+    else:
+        if not (user and password):
+            raise RuntimeError(f"{BTC_CONF} has no rpcuser and rpcpassword, which P2Poolv2 needs. Add them, then run setup again.")
+        write_private(TOML, p2pool_toml_text(user, password, address))
+        log(f"  wrote {TOML}")
+
+    log("2/4  P2Poolv2")
+    if (NODE_DIR / "p2poolv2").exists():
+        log(f"  already installed: {p2pool_installed()}")
+    else:
+        tmp = Path(tempfile.mkdtemp(prefix="p2pool-setup-"))
+        try:
+            new, static_new, changelog = fetch_release(p2pool_latest(), tmp, log)
+            for b, src in new.items():
+                shutil.copy2(src, NODE_DIR / b)
+            shutil.rmtree(NODE_DIR / "static", ignore_errors=True)
+            shutil.copytree(static_new, NODE_DIR / "static")
+            if changelog:
+                shutil.copy2(changelog, NODE_DIR / "CHANGELOG.md")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        log(f"  installed {p2pool_installed()}")
+
+    log("3/4  Bitcoin Core (building from source takes 10 to 20 minutes)")
+    if (BTC_BIN / "bitcoind").exists():
+        log(f"  already installed: {btc_installed_rev()[:12]}")
+    else:
+        install_bitcoin_bins(build_bitcoind(log))
+        log(f"  installed {btc_installed_rev()[:12]}")
+
+    log("4/4  Services")
+    for unit, text in (("bitcoind", bitcoind_unit_text()), ("p2poolv2", p2poolv2_unit_text())):
+        f = UNIT_DIR / f"{unit}.service"
+        if f.exists():
+            log(f"  keeping {f}")
+        else:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+            log(f"  wrote {f}")
+    systemctl("daemon-reload", log=log)
+    set_boot(True, log)
+    systemctl("start", "p2poolv2", log=log)  # Requires= starts bitcoind first
+    log("Waiting for P2Poolv2 to answer …")
+    if not wait_healthy(api_url(TOML.read_text()), secs=180):
+        raise RuntimeError("P2Poolv2 did not answer within 3 minutes. Check Logs for P2Poolv2 and Bitcoin Core.")
+    log("Both nodes are running. Bitcoin Core now syncs testnet5, which can take a while.")
 
 
 # ---------- p2poolv2_cli menu (Tools tab) ----------
@@ -466,7 +740,56 @@ def selftest():
         CONFIGS = real
         shutil.rmtree(d)
     _test_p2pool_rollback()
+    _test_setup_pieces()
     print("selftest ok")
+
+
+def _test_setup_pieces():
+    global NODE_DIR, BTC_BIN, UNIT_DIR
+    d = Path(tempfile.mkdtemp())
+    try:
+        # paths.toml: defaults, overrides with ~, unknown keys refused
+        assert load_paths(d / "none.toml")["node_dir"] == DATA_DIR / "p2poolv2"
+        (d / "p.toml").write_text('node_dir = "~/x y"\npeer_script = "/a/peer.py"\n')
+        p = load_paths(d / "p.toml")
+        assert p["node_dir"] == Path.home() / "x y" and p["peer_script"] == Path("/a/peer.py") and p["btc_src"] == DATA_DIR / "bitcoin-src"
+        (d / "bad.toml").write_text('nodedir = "/x"\n')
+        try:
+            load_paths(d / "bad.toml"); raise AssertionError("unknown paths.toml key accepted")
+        except SystemExit:
+            pass
+        # templates: both configs agree on credentials and ports, the address lands, odd characters stay escaped
+        pw = 'p"w\\x'
+        t = tomllib.loads(p2pool_toml_text("u", pw, "tb1qexample"))
+        assert t["bitcoinrpc"] == {"url": f"http://127.0.0.1:{RPC_PORT}", "username": "u", "password": pw}
+        assert t["stratum"]["solo_address"] == "tb1qexample" and t["stratum"]["network"] == "testnet5"
+        assert t["stratum"]["zmqpubhashblock"].endswith(str(ZMQ_PORT)) and api_url(p2pool_toml_text("u", "p", "a")) == f"http://127.0.0.1:{API_PORT}"
+        conf = bitcoin_conf_text("u", "secret")
+        assert rpc_creds(conf) == ("u", "secret") and f"rpcport={RPC_PORT}" in conf and f":{ZMQ_PORT}" in conf
+        assert rpc_creds("rpcuser=a\nrpcpassword=b\n[testnet5]\nrpcpassword=c # note\n[main]\nrpcuser=z\n") == ("a", "c")
+        assert rpc_creds("server=1\n") == (None, None)
+        # write_private: 0600 and never overwrites
+        write_private(d / "c" / "s.conf", "x")
+        assert (d / "c" / "s.conf").stat().st_mode & 0o777 == 0o600
+        try:
+            write_private(d / "c" / "s.conf", "y"); raise AssertionError("write_private overwrote a file")
+        except FileExistsError:
+            pass
+        # units quote paths with spaces; setup_needed follows binaries + units
+        real = NODE_DIR, BTC_BIN, UNIT_DIR
+        NODE_DIR, BTC_BIN, UNIT_DIR = d / "node dir", d / "btc bin", d / "units"
+        try:
+            assert f'ExecStart="{d}/node dir/p2poolv2" --config' in p2poolv2_unit_text()
+            assert f'Environment="P2POOL_STATIC_DIR={d}/node dir/static"' in p2poolv2_unit_text()
+            assert f'ExecStart="{d}/btc bin/bitcoind" "-conf=' in bitcoind_unit_text()
+            assert setup_needed()
+            for f in (NODE_DIR / "p2poolv2", BTC_BIN / "bitcoind", UNIT_DIR / "bitcoind.service", UNIT_DIR / "p2poolv2.service"):
+                f.parent.mkdir(parents=True, exist_ok=True); f.touch()
+            assert not setup_needed()
+        finally:
+            NODE_DIR, BTC_BIN, UNIT_DIR = real
+    finally:
+        shutil.rmtree(d)
 
 
 def _test_p2pool_rollback():
@@ -519,6 +842,10 @@ def _test_p2pool_rollback():
 def cli(argv):
     if argv[:1] == ["--selftest"]:
         return selftest()
+    if argv[:1] == ["--version"]:
+        return print(f"p2poolv2ctl {__version__}")
+    if argv[:1] == ["setup"] and len(argv) == 2:
+        return setup(argv[1])
     if argv[:1] == ["update"] and argv[1:2] == ["bitcoind"]:
         return update_bitcoind()
     if argv[:1] == ["update"] and argv[1:2] == ["p2pool"]:

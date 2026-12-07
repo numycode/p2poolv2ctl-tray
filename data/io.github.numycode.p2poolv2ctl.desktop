@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=p2poolv2ctl
+GenericName=Mining node control
+Comment=Run, configure and update your P2Poolv2 and Bitcoin Core nodes
+Exec=p2poolv2ctl
+Icon=io.github.numycode.p2poolv2ctl
+Terminal=false
+Categories=Network;System;Monitor;
+Keywords=bitcoin;mining;p2pool;p2poolv2;node;testnet;

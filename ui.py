@@ -513,7 +513,7 @@ class ServicePanel(QWidget):
                     time.strftime("%H:%M", time.localtime(last)) if last else "–",
                     nxt if self.active else "–"]
             caps = ["records saved", "last saved", "next save"]
-            self.meta.setText(f"Saves to {core.PEER_DB.name} once an hour while P2Poolv2 runs")
+            self.meta.setText("Saves to peer_logs.db once an hour while P2Poolv2 runs")
         else:
             tip = s.get("tip")
             vals = [f"{tip:,}" if tip is not None else "–", str(s["p2p_peers"]) if "p2p_peers" in s else "–",
@@ -574,11 +574,18 @@ class Window(QWidget):
         o.setContentsMargins(0, 4, 0, 0)
         o.setSpacing(0)
         self.panels = {u: ServicePanel(u, app) for u in core.UNITS}
-        o.addWidget(rule())
-        o.addWidget(self.panels["bitcoind"])
-        o.addWidget(rule())
-        o.addWidget(self.panels["p2poolv2"])
-        o.addWidget(rule())
+        self.setup_box = self.build_setup_box(app)
+        o.addWidget(self.setup_box)
+        self.nodes = QWidget()  # hidden while the first-run setup is still needed
+        nv = QVBoxLayout(self.nodes)
+        nv.setContentsMargins(0, 0, 0, 0)
+        nv.setSpacing(0)
+        o.addWidget(self.nodes)
+        nv.addWidget(rule())
+        nv.addWidget(self.panels["bitcoind"])
+        nv.addWidget(rule())
+        nv.addWidget(self.panels["p2poolv2"])
+        nv.addWidget(rule())
         self.panels[core.PEER_UNIT] = ServicePanel(core.PEER_UNIT, app)
         self.peer_section = QWidget()
         ps = QVBoxLayout(self.peer_section)
@@ -587,7 +594,7 @@ class Window(QWidget):
         ps.addWidget(self.panels[core.PEER_UNIT])
         ps.addWidget(rule())
         self.peer_section.hide()  # shown while peer data collection is on
-        o.addWidget(self.peer_section)
+        nv.addWidget(self.peer_section)
         o.addStretch()
         foot = QHBoxLayout()
         foot.addStretch()
@@ -731,24 +738,87 @@ class Window(QWidget):
         sv.addWidget(self.setting_row("Start both nodes when the computer boots",
                                       "Bitcoin Core and P2Poolv2 start at boot, even before you log in.", self.boot)[0])
         sv.addWidget(rule())
+        self.autostart = QCheckBox()
+        self.autostart.setAccessibleName("Show in the tray at login")
+        self.autostart.setChecked(core.autostart_enabled())
+        self.autostart.toggled.connect(core.set_autostart)
+        sv.addWidget(self.setting_row("Show in the tray at login",
+                                      "p2poolv2ctl starts in the system tray when you log in, so the nodes are one click away.",
+                                      self.autostart)[0])
+        sv.addWidget(rule())
         self.peer_toggle = QCheckBox()
         self.peer_toggle.setAccessibleName("Peer data collection")
         self.peer_toggle.toggled.connect(app.set_peer)
+        script = core.PEER_SCRIPT or Path("peer_data.py")
         row, col = self.setting_row(
             "Peer data collection",
-            f"Runs {core.PEER_SCRIPT.name} alongside your nodes. Once an hour it saves this node's chain info and "
-            f"peer list to {core.PEER_DB.name}, in the same folder. Nothing is sent anywhere else.", self.peer_toggle)
+            f"Runs {script.name} alongside your nodes. Once an hour it saves this node's chain info and "
+            f"peer list to peer_logs.db, in the same folder. Nothing is sent anywhere else.", self.peer_toggle)
         self.peer_info = label("", "faint")
         self.peer_info.setWordWrap(True)
         self.peer_info.setFixedWidth(560)
         col.addWidget(self.peer_info)
-        sv.addWidget(row)
-        sv.addWidget(rule())
+        self.peer_row = QWidget()  # only offered when paths.toml names a peer data script
+        pr = QVBoxLayout(self.peer_row)
+        pr.setContentsMargins(0, 0, 0, 0)
+        pr.setSpacing(0)
+        pr.addWidget(row)
+        pr.addWidget(rule())
+        sv.addWidget(self.peer_row)
         sv.addStretch()
         self.stack.addWidget(st)
 
+        self.set_setup_mode(core.setup_needed())
         self.setStyleSheet(qss(app.sans, app.mono))
         self.popup = make_popup(self)
+
+    def build_setup_box(self, app):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 18, 0, 0)
+        v.setSpacing(10)
+        v.addWidget(rule())
+        v.addSpacing(8)
+        v.addWidget(label("Set up your nodes", "section"))
+        d = label("p2poolv2ctl downloads P2Poolv2, builds Bitcoin Core for testnet5 from source, writes both configs "
+                  "with fresh passwords, and starts them as services. It takes 10 to 20 minutes and about 3 GB of disk. "
+                  "Anything already set up is kept.", "meta")
+        d.setWordWrap(True)
+        d.setFixedWidth(620)
+        drow = QHBoxLayout()  # a wrapped label straight in a column gets squeezed; in a row it keeps its height
+        drow.addWidget(d)
+        drow.addStretch()
+        v.addLayout(drow)
+        v.addSpacing(6)
+        v.addWidget(label("Payout address", "cap"))
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        self.setup_addr = QLineEdit()
+        self.setup_addr.setObjectName("data")
+        self.setup_addr.setPlaceholderText("tb1…  the testnet address your mining rewards go to")
+        self.setup_addr.setAccessibleName("Payout address")
+        self.setup_addr.returnPressed.connect(self.start_setup)
+        row.addWidget(self.setup_addr, 1)
+        self.setup_btn = button("Set up and start", self.start_setup, "primary")
+        row.addWidget(self.setup_btn)
+        v.addLayout(row)
+        self.setup_msg = label("Progress shows in Logs, under Install output.", "faint")
+        self.setup_msg.setWordWrap(True)
+        v.addWidget(self.setup_msg)
+        return w
+
+    def start_setup(self):
+        addr = self.setup_addr.text().strip()
+        if not core.TOML.exists() and not re.fullmatch(r"[A-Za-z0-9]{20,100}", addr):
+            self.setup_msg.setText("Enter the testnet address your mining rewards should go to (it starts with tb1).")
+            return
+        self.setup_msg.setText("Progress shows in Logs, under Install output.")
+        self.app.run_job("Setting up both nodes", lambda log: core.setup(addr, log))
+
+    def set_setup_mode(self, needed):
+        self.setup_box.setVisible(needed)
+        self.nodes.setVisible(not needed)
+        self.setup_addr.setVisible(not core.TOML.exists())  # an existing config already has an address
 
     def setting_row(self, title, desc, toggle):
         w = QWidget()
@@ -768,22 +838,24 @@ class Window(QWidget):
         return w, col
 
     def set_peer_state(self, s, busy):
-        found = core.PEER_SCRIPT.exists()
+        found = bool(core.PEER_SCRIPT and core.PEER_SCRIPT.exists())
         on = s.get("peer_enabled", False)
+        self.peer_row.setVisible(found or on)
         if not busy:
             self.peer_toggle.blockSignals(True)
             self.peer_toggle.setChecked(on)
             self.peer_toggle.blockSignals(False)
         self.peer_toggle.setEnabled(not busy and (found or on))
         if not found and not on:
-            text = f"{core.PEER_SCRIPT.name} isn't in {core.PEER_SCRIPT.parent}, so this can't be turned on."
+            text = ""  # the row is hidden
         elif not on:
             text = "Off."
         else:
             text = {"active": "Running.", "failed": "Stopped after an error. See Logs, then Peer data.",
                     "activating": "Restarting after an error."}.get(s.get(core.PEER_UNIT), "Stopped. It starts with P2Poolv2.")
             if "peer_records" in s:
-                text += f" {s['peer_records']:,} records saved so far."
+                n = s["peer_records"]
+                text += f" {n:,} record{'' if n == 1 else 's'} saved so far."
         self.peer_info.setText(text)
         tab = self.log_group.button(LOG_KEYS.index(core.PEER_UNIT))
         tab.setVisible(on)
@@ -1153,8 +1225,7 @@ class App:
         def work():  # systemctl can be slow; keep it off the UI thread
             err = ""
             try:
-                subprocess.run(["systemctl", "--user", "enable" if on else "disable", *core.UNITS],
-                               check=True, capture_output=True, timeout=15)
+                core.set_boot(on, log=lambda _line: None)
             except Exception as e:
                 err = str(e)
             self.bus.boot_done.emit(err, core.boot_enabled())
@@ -1196,7 +1267,12 @@ class App:
         self.win.mark.lit = lit
         self.win.mark.update()
         self.tray.setIcon(mark_icon(lit))
-        if not self.busy and time.monotonic() >= self.sub_hold:
+        setup = core.setup_needed()
+        self.win.set_setup_mode(setup)
+        self.win.setup_btn.setEnabled(not self.busy)
+        if setup and not self.busy and time.monotonic() >= self.sub_hold:
+            self.win.sub.setText("Not set up yet")
+        elif not self.busy and time.monotonic() >= self.sub_hold:
             # all good says nothing: the subtitle only speaks up when something is off
             self.win.sub.setText({(True, True): "",
                                   (True, False): "Bitcoin Core is running. P2Poolv2 is stopped.",
@@ -1340,7 +1416,7 @@ class App:
         if not self.win.isVisible() or not ok:
             self.tray.showMessage("p2poolv2ctl", msg if not ok else f"{msg}: done", mark_icon(self.lit()), 6000)
         self.poll()
-        if was.startswith("Installing"):
+        if was.startswith(("Installing", "Setting up")):
             self.check_versions()
         else:
             self.render_banners()
@@ -1374,7 +1450,7 @@ class App:
 def run(hidden=False):
     qapp = QApplication(sys.argv)
     qapp.setApplicationName("p2poolv2ctl")
-    qapp.setDesktopFileName("p2poolv2ctl")
+    qapp.setDesktopFileName(core.APP_ID)  # matches the installed .desktop file, so Wayland finds the icon
     qapp.setWindowIcon(QIcon(str(ASSETS / "mark.svg")))
     qapp.setQuitOnLastWindowClosed(False)
 

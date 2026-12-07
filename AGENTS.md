@@ -14,9 +14,12 @@ Expected load: **one person on one machine**. Don't add multi-user, server or sc
 ## Files
 
 ```
-p2poolv2ctl.py   core + CLI, no Qt: paths, systemctl, status, updates, config saving, self-test
+p2poolv2ctl.py   core + CLI, no Qt: paths, systemctl, status, setup, updates, config saving, self-test
 ui.py            Qt (PySide6): layer-shell popup, tray icon, animations, styling
-assets/          bundled fonts (Inter, JetBrains Mono, OFL licences), logo mark.svg, switch and chevron SVGs
+assets/          bundled fonts (Inter, JetBrains Mono, OFL licences), logo mark.svg (also the app icon), switch and chevron SVGs
+data/            .desktop file and AppStream metainfo (app id io.github.numycode.p2poolv2ctl)
+Makefile         install/uninstall with PREFIX and DESTDIR (used by the RPM and for hand installs)
+p2poolv2ctl.spec RPM spec (noarch); .copr/Makefile builds the SRPM for COPR
 README.md        user-facing summary (notes the project is 100% AI-written)
 LICENSE          MIT (code only; fonts are OFL, logo is p2poolv2.org's)
 ```
@@ -31,36 +34,39 @@ python3 p2poolv2ctl.py                       # tray + popup open
 python3 p2poolv2ctl.py --hidden              # tray only (what autostart runs)
 python3 p2poolv2ctl.py update p2pool [--yes] # CLI update; prints release notes and asks first
 python3 p2poolv2ctl.py update bitcoind       # fetch, rebuild, install, restart (10-20 min)
+python3 p2poolv2ctl.py setup <address>       # first run, what the Set up panel runs
 ```
 
-- The self-test (`selftest()` and `_test_p2pool_rollback()`) covers version compare, sha256, TOML/API-URL parsing, safe config save, and both P2Poolv2 rollback paths (failed health check, failed file swap). It runs on fake files in a temp dir and never touches the real node. Add a case there when you change risky logic. There is no pytest; keep it stdlib-only.
+- The self-test (`selftest()`, `_test_p2pool_rollback()`, `_test_setup_pieces()`) covers version compare, sha256, TOML/API-URL parsing, safe config save, both P2Poolv2 rollback paths (failed health check, failed file swap), the Tools form, `paths.toml`, the setup config templates, unit texts and `setup_needed()`. The RPM's `%check` runs it too. It runs on fake files in a temp dir and never touches the real node. Add a case there when you change risky logic. There is no pytest; keep it stdlib-only.
 - **UI check without the desktop:** render offscreen and look at the PNG.
   `QT_QPA_PLATFORM=offscreen` + `App(qapp, hidden=False)` + `app.win.grab().save(...)`. Offscreen has no blur, no layer-shell and no icon theme, so `make_popup` and `enable_blur` return False there. That's expected.
 - **Restart the running app** after changes: `pkill -f "^python3 p2poolv2ctl.py"`, then `setsid -f python3 p2poolv2ctl.py --hidden`. Anchor the pattern with `^`. An unanchored `pkill -f` also matches the shell running it.
 - **Test scripts that build `App()` are live apps.** Each one adds a real tray icon and acts on the real systemd units, so the user's clicks can land in your copy instead of the real app. Patch the `core` functions they call, keep them short-lived, and kill them when you're done.
 
-## Machine layout the code assumes
+## Paths, setup and services
 
-Paths are constants at the top of `p2poolv2ctl.py`. `BASE` is the repo's parent folder:
+Paths come from `~/.config/p2poolv2ctl/paths.toml` (`load_paths()`), so the code doesn't care where it's installed. Keys, with the defaults used when unset:
 
 ```
-<BASE>/                                     (currently ~/Downloads/p2poolv2ctl)
-  p2poolv2ctl-tray/                         this repo
-  p2poolv2_node-x86_64-unknown-linux-gnu/   NODE_DIR: p2poolv2, p2poolv2_cli, p2poolv2.toml, store.db, logs/, static/
-  bitcoin-t5/                               BTC_SRC: shallow git clone of the testnet5 branch
-~/.local/opt/bitcoin-t5/bin/                BTC_BIN: installed bitcoind, bitcoin-cli, REV (installed commit)
-~/.bitcoin/bitcoin.conf                     BTC_CONF (testnet5 section; RPC 127.0.0.1:38333, ZMQ hashblock 28332)
+node_dir     ~/.local/share/p2poolv2ctl/p2poolv2      NODE_DIR: p2poolv2, p2poolv2_cli, p2poolv2.toml, store.db, logs/, static/
+btc_src      ~/.local/share/p2poolv2ctl/bitcoin-src   BTC_SRC: shallow git clone of the testnet5 branch
+btc_bin      ~/.local/share/p2poolv2ctl/bitcoin/bin   BTC_BIN: bitcoind, bitcoin-cli, REV (installed commit)
+btc_conf     ~/.bitcoin/bitcoin.conf                  BTC_CONF (testnet5 section; RPC 127.0.0.1:38333, ZMQ hashblock 28332)
+peer_script  (unset)                                  opt-in peer data script; its Settings row only shows when set
 ```
 
-**Not in the repo** (machine-specific; recreate them if missing, and update them if `BASE` moves):
+The original machine (set up by hand before packaging) points every key at its old folders under `~/Downloads/p2poolv2ctl`. Don't move them.
 
-- `~/.config/systemd/user/bitcoind.service`: `ExecStart=%h/.local/opt/bitcoin-t5/bin/bitcoind -conf=%h/.bitcoin/bitcoin.conf`, `TimeoutStopSec=600`, `Restart=on-failure`, `WantedBy=default.target`.
-- `~/.config/systemd/user/p2poolv2.service`: `Requires=`/`After=bitcoind.service`, `WorkingDirectory=<NODE_DIR>`, `Environment="P2POOL_STATIC_DIR=<NODE_DIR>/static"` (quoted, because the path may contain spaces), `ExecStart="<NODE_DIR>/p2poolv2" --config p2poolv2.toml`, `Restart=on-failure`.
-- `~/.local/share/applications/p2poolv2ctl.desktop` and `~/.config/autostart/p2poolv2ctl.desktop` (autostart adds `--hidden`). Icon id `p2poolv2ctl`, from `~/.local/share/icons/hicolor/scalable/apps/p2poolv2ctl.svg`.
-- User lingering is on (`loginctl enable-linger`), so both services start at boot without a login.
-- `~/.config/systemd/user/peer-data.service` is **written by the app** (`peer_unit_text()`) when the user turns on *Peer data collection* in Settings. It runs `<BASE>/peer_data.py` with `python3 -u` (unbuffered, so output reaches journald live), `WorkingDirectory=<BASE>` (its `peer_logs.db` lands there), with `PartOf=` + `WantedBy=p2poolv2.service`, so once enabled it starts, stops and restarts with P2Poolv2. Turning it off disables it.
+**First-run setup** (`setup()`, the Overview *Set up* panel while `setup_needed()`): config templates (`bitcoin_conf_text`, `p2pool_toml_text`, fresh RPC password, mode 0600, written only if absent) → P2Poolv2 release via `fetch_release()` (shared with `update_p2pool`) → `build_bitcoind()` + `install_bitcoin_bins()` (shared with `update_bitcoind`) → unit files → `set_boot(True)` → start, wait for `/health`. Every step skips what's already there, so a failed setup is fixed by running it again. It never edits an existing config or unit.
 
-**Peer data collection is opt-in.** `peer_data.py` was written by someone else, lives next to the repo (not in it), and must not be committed, edited or enabled without the user asking. It only queries the local node and writes a local SQLite file. It queries the API at `127.0.0.1:46885` (`api_nodes`). Until 2026-12-06 it had no port and saved the placeholder `0x61000073`, so rows from before then hold no data.
+**Units** (`~/.config/systemd/user/`), texts in `bitcoind_unit_text()` / `p2poolv2_unit_text()`:
+- `bitcoind.service`: `TimeoutStopSec=600` (a clean shutdown flushes the chainstate), `Restart=on-failure`, `WantedBy=default.target`.
+- `p2poolv2.service`: `Requires=`/`After=bitcoind.service`, `WorkingDirectory=<NODE_DIR>`, `Environment="P2POOL_STATIC_DIR=<NODE_DIR>/static"` and `ExecStart` quoted, because paths may contain spaces.
+- `peer-data.service` (`peer_unit_text()`), written when the user turns on *Peer data collection*. It runs the script with `python3 -u` (unbuffered, so output reaches journald live), `WorkingDirectory` = the script's folder (its `peer_logs.db` lands there), `PartOf=` + `WantedBy=p2poolv2.service`, so once enabled it starts, stops and restarts with P2Poolv2.
+- *Start at boot* (`set_boot`) enables both units and turns on lingering (`loginctl enable-linger`), so they start before login.
+- *Show in the tray at login* (`set_autostart`) writes `~/.config/autostart/<app id>.desktop`, whose `Exec` points at the running install. It also removes the old hand-made `p2poolv2ctl.desktop`.
+
+**Peer data collection is opt-in.** `peer_data.py` was written by someone else, lives outside the repo (named by `peer_script`), is never packaged, and must not be committed, edited or enabled without the user asking. It only queries the local node and writes a local SQLite file. It queries the API at `127.0.0.1:46885` (`api_nodes`). Until 2026-12-06 it had no port and saved the placeholder `0x61000073`, so rows from before then hold no data.
 
 `Requires=` matters: starting `p2poolv2` also starts `bitcoind`, and stopping or restarting `bitcoind` also stops or restarts `p2poolv2`. Code relies on this. For example, "Restart Bitcoin Core" only restarts `bitcoind`.
 
@@ -99,6 +105,14 @@ These protect a running mining node. Keep each of them when you refactor:
 - **Styling** lives in `qss()` and is applied to the window only, not the app. Dialogs (`QMessageBox`) stay native Breeze. `QMenu` inside the window has an explicit solid style, because the window's `background: transparent` would otherwise leak into menus.
 - **Motion** responds to something the user did or the nodes did: sliding tab `Pill`, page `rise_in`, `StatusDot` colour fade and pulse, `flash` on a new block or share, banner `reveal`, logo pulse during installs. All durations go through `ms()`, which scales by KDE's `AnimationDurationFactor` (0 turns animations off). Don't add ambient or looping decoration.
 - Focus rings are for keyboard users only: `button()` sets `Qt.TabFocus`.
+
+## Packaging and releases
+
+- **Format:** an RPM in the COPR repo `numycode/p2poolv2ctl`. Not Flatpak: the app runs `systemctl --user`, `journalctl` and compilers on the host, and calls system KDE libraries through ctypes, which needs Fedora's own PySide6. Not pip, for the same reason.
+- `p2poolv2ctl.spec`: `Requires` the libraries `ui.py` loads (`python3-pyside6`, `kf6-kwindowsystem`, `layer-shell-qt`), `Recommends` the Bitcoin Core build dependencies. Keep both lists in step with the code.
+- **COPR** builds on every `v*` tag through a GitHub webhook, using the `make srpm` method (`.copr/Makefile`: `git archive` + `rpmbuild -bs`). It fails if the spec `Version` differs from `__version__`.
+- **Release routine:** bump `__version__` in `p2poolv2ctl.py`, `Version` and `%changelog` in the spec, and `<release>` in the metainfo. Commit, tag `vX.Y.Z`, push the tag. dnf and Discover offer the update.
+- **Test a build locally** in a clean container: `podman run --rm -v <dir>:/work:Z registry.fedoraproject.org/fedora:45`, then `dnf builddep` + `rpmbuild -ba` on a tarball of `git ls-files`.
 
 ## Conventions
 

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.numycode.p2poolv2ctl</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>p2poolv2ctl</name>
+  <summary>Run and update a testnet5 P2Poolv2 node and its Bitcoin Core</summary>
+  <description>
+    <p>
+      A KDE Plasma tray app for a P2Poolv2 mining node on testnet5. It sets both nodes up on first run,
+      starts and stops them, edits their configs, shows live logs, and installs updates after checking them.
+    </p>
+    <p>
+      This project is 100% AI-written. Read it before you trust it with a node.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.numycode.p2poolv2ctl.desktop</launchable>
+  <url type="homepage">https://github.com/numycode/p2poolv2ctl-tray</url>
+  <url type="bugtracker">https://github.com/numycode/p2poolv2ctl-tray/issues</url>
+  <developer id="io.github.numycode">
+    <name>numycode</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-06"/>
+  </releases>
+</component>
