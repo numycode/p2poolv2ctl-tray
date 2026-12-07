@@ -8,6 +8,7 @@ A KDE tray app for running a testnet5 [P2Poolv2](https://github.com/p2poolv2/p2p
 - Start at boot
 - Edit `p2poolv2.toml` and `bitcoin.conf` (TOML is validated; a `.bak` is kept)
 - Live logs from journald
+- Tools tab: a menu for `p2poolv2_cli` (chain info, shares, share lookup, PPLNS, peers, block/unblock IPs, transactions, addresses, API credentials)
 - Detects new P2Poolv2 releases and new commits on the testnet5 Bitcoin Core branch, with one-click install (sha256-verified, automatic rollback if the new version doesn't come up)
 
 ## Run

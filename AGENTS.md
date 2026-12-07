@@ -16,7 +16,7 @@ Expected load: **one person on one machine**. Don't add multi-user, server or sc
 ```
 p2poolv2ctl.py   core + CLI, no Qt: paths, systemctl, status, updates, config saving, self-test
 ui.py            Qt (PySide6): layer-shell popup, tray icon, animations, styling
-assets/          bundled fonts (Inter, JetBrains Mono, OFL licences), logo mark.svg, switch SVGs
+assets/          bundled fonts (Inter, JetBrains Mono, OFL licences), logo mark.svg, switch and chevron SVGs
 README.md        user-facing summary (notes the project is 100% AI-written)
 LICENSE          MIT (code only; fonts are OFL, logo is p2poolv2.org's)
 ```
@@ -78,13 +78,14 @@ These protect a running mining node. Keep each of them when you refactor:
 
 ## UI architecture (`ui.py`)
 
-- **Threads:** blocking work (systemctl, bitcoin-cli, HTTP, git, builds, `journalctl -f`) runs in `threading.Thread`. Results come back to the UI thread **only** through `Bus` signals (`status`, `versions`, `job_log`, `job_done`, `follow_line`). Never touch widgets from a worker thread.
+- **Threads:** blocking work (systemctl, bitcoin-cli, HTTP, git, builds, `journalctl -f`) runs in `threading.Thread`. Results come back to the UI thread **only** through `Bus` signals (`status`, `versions`, `job_log`, `job_done`, `follow_line`, `boot_done`, `tool_done`). Never touch widgets from a worker thread.
 - **Polling:** `status()` every 5 s, guarded by `poll_lock` so polls never overlap. Version check every 30 min (GitHub allows 60 unauthenticated calls an hour).
 - **Jobs:** `App.run_job(title, fn)` runs one action at a time. `fn(log)` receives a line logger, and `self.busy` disables action buttons. A job title starting with `"Installing <Name>"` drives the banner progress state, so keep that prefix.
 - **Popup, not window:** `make_popup()` turns the window into a **layer-shell** surface (LayerShellQt via `ctypes`, anchored bottom-right, exclusive zone 0 so it sits above the panel, keyboard OnDemand). It must run after `winId()` and **before the first show**. It closes on Escape, on a tray click, or when activation moves to another app (`_dismiss_if_elsewhere`). It stays open while one of our own modal dialogs is active. `dismissed_at` stops the tray click that dismissed it from reopening it.
 - **Blur:** `enable_blur()` calls `KWindowEffects::enableBlurBehind` from `libKF6WindowSystem` via `ctypes`, with the rounded window shape as the region. Re-apply it on show.
 - **ctypes + C++ mangled symbols:** this only works because PySide6 is **Fedora's RPM** (`python3-pyside6`), linked against the same system Qt as KDE. A pip PySide6 bundles its own Qt and would crash here. Both helpers return False instead of raising, and the app still works without blur or layer-shell (for example offscreen or on X11).
 - **Single instance:** a `QLocalServer` named `p2poolv2ctl-<uid>`. A second launch sends `show` (or `hidden`) to the first and exits.
+- **Tools tab:** a menu for `p2poolv2_cli`, driven by `core.CLI_TOOLS` (group, title, description, base args, form fields). `cli_argv()` turns a form into arguments (validated, positionals after `--` so a value can't pose as an option; covered by the self-test), and `run_cli()` runs it with `--config` in a thread (60 s timeout, output capped at 2 MB). To add a command, add an entry to `CLI_TOOLS`; the form builds itself. `db` commands are left out on purpose: they need the node stopped, and one rewrites the share database.
 - **Settings tab:** start-at-boot and peer data collection toggles (`setting_row`). While collection is on, Overview shows a third `ServicePanel` (records saved, last and next save; the popup grows to fit) and the Logs page shows a *Peer data* tab. `status()` reports the collector's systemd state under the unit name (`"peer-data"`), like the other services. `LOG_KEYS` is the order of the log tabs.
 - **Status colours:** dots are GREEN = running, YELLOW = starting, stopping, restarting, or "active" while RPC/API is still warming up (bitcoind error `-28`/Loading/Verifying, P2Poolv2 API not answering), RED = stopped or failed. The header and tray logo dots are orange (lit) or grey. Left pair = Bitcoin Core, right pair = P2Poolv2. Fully lit, it is exactly the p2poolv2.org mark.
 - The Start/Stop button decides by its own label (`toggle.text() == "Stop"`), because systemd reports a crash-looping unit as `activating`.

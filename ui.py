@@ -1,5 +1,5 @@
 """p2poolv2ctl: frosted-glass window + tray icon. Started by p2poolv2ctl.py with no arguments."""
-import ctypes, datetime, html, math, os, re, socket, subprocess, sys, threading, time, tomllib, webbrowser
+import ctypes, datetime, html, math, os, re, shlex, socket, subprocess, sys, threading, time, tomllib, webbrowser
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject, QParallelAnimationGroup, QPoint,
@@ -7,7 +7,7 @@ from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject, Q
 from PySide6.QtGui import (QAction, QColor, QFontDatabase, QIcon, QPainter, QPainterPath, QPixmap, QRegion,
                            QSyntaxHighlighter, QTextCharFormat, QFont)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit,
                                QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
                                QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
 
@@ -284,6 +284,7 @@ class Bus(QObject):
     job_done = Signal(str, bool)
     boot_done = Signal(str, bool)  # error text ("" if fine), boot enabled now
     follow_line = Signal(int, str)
+    tool_done = Signal(str, bool, str)  # Tools command key, ok, output
 
 
 def qss(sans, mono):
@@ -297,6 +298,7 @@ def qss(sans, mono):
     QLabel#mono {{ font-family: "{mono}"; font-size: 12px; color: rgba(255,255,255,0.7); }}
     QLabel#error {{ color: {RED}; }}
     QLabel#faint {{ color: rgba(255,255,255,0.34); font-size: 12px; }}
+    QLabel#cmd {{ color: rgba(255,255,255,0.34); font-family: "{mono}"; font-size: 11px; }}
     QFrame#rule {{ background: rgba(255,255,255,0.09); border: none; min-height: 1px; max-height: 1px; }}
     QPushButton {{ border: 1px solid rgba(255,255,255,0.16); border-radius: 7px; padding: 6px 14px;
                    background: rgba(255,255,255,0.05); }}
@@ -320,6 +322,20 @@ def qss(sans, mono):
                       background: rgba(0,0,0,0.30); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px;
                       padding: 6px; selection-background-color: rgba(247,147,26,0.45); }}
     QPlainTextEdit:focus {{ border-color: rgba(255,255,255,0.28); }}
+    QLineEdit#data {{ font-family: "{mono}"; font-size: 12px; }}
+    QLineEdit, QComboBox {{ background: rgba(0,0,0,0.30);
+                            border: 1px solid rgba(255,255,255,0.10); border-radius: 7px; padding: 5px 8px;
+                            selection-background-color: rgba(247,147,26,0.45); }}
+    QLineEdit:focus, QComboBox:focus {{ border-color: rgba(255,255,255,0.32); }}
+    QComboBox::drop-down {{ border: none; width: 22px; }}
+    QComboBox::down-arrow {{ image: url("{ASSETS}/chevron.svg"); width: 10px; height: 6px; }}
+    QComboBox QAbstractItemView {{ background: #1E1A17; border: 1px solid rgba(255,255,255,0.12); outline: 0;
+                                   selection-background-color: rgba(247,147,26,0.22); padding: 4px; }}
+    QPushButton#menuitem {{ text-align: left; border: none; background: transparent; color: rgba(255,255,255,0.6);
+                            padding: 5px 10px; border-radius: 6px; }}
+    QPushButton#menuitem:hover {{ color: #FFFFFF; }}
+    QPushButton#menuitem:checked {{ color: #FFFFFF; background: rgba(255,255,255,0.09); }}
+    QPushButton#menuitem:focus {{ border: 1px solid rgba(255,255,255,0.6); }}
     QCheckBox {{ spacing: 9px; }}
     QCheckBox:focus {{ color: #FFFFFF; text-decoration: underline; }}
     QCheckBox::indicator {{ width: 30px; height: 16px; image: url("{ASSETS}/switch-off.svg"); }}
@@ -328,7 +344,9 @@ def qss(sans, mono):
     QProgressBar::chunk {{ background: {ORANGE}; border-radius: 2px; }}
     QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
     QScrollBar::handle:vertical {{ background: rgba(255,255,255,0.18); border-radius: 3px; min-height: 28px; }}
-    QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ height: 0; background: none; }}
+    QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
+    QScrollBar::handle:horizontal {{ background: rgba(255,255,255,0.18); border-radius: 3px; min-width: 28px; }}
+    QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ height: 0; width: 0; background: none; }}
     QMenu {{ background: #1E1A17; border: 1px solid rgba(255,255,255,0.12); padding: 4px; }}
     QMenu::item {{ background: transparent; padding: 6px 22px 6px 12px; border-radius: 5px; }}
     QMenu::item:selected {{ background: rgba(247,147,26,0.22); color: #FFFFFF; }}
@@ -537,7 +555,7 @@ class Window(QWidget):
         head.addStretch()
         self.stack = QStackedWidget()
         group = QButtonGroup(self)
-        for i, name in enumerate(("Overview", "Configuration", "Logs", "Settings")):
+        for i, name in enumerate(("Overview", "Configuration", "Logs", "Tools", "Settings")):
             t = button(name, lambda _=False, i=i: self.show_page(i), "nav")
             t.setCheckable(True)
             group.addButton(t, i)
@@ -643,6 +661,62 @@ class Window(QWidget):
         self.stack.addWidget(lg)
         self.log_key = "p2poolv2"
         self.log_group.button(0).setChecked(True)
+
+        # tools: a form for each p2poolv2_cli command
+        tl = QWidget()
+        th = QHBoxLayout(tl)
+        th.setContentsMargins(0, 4, 0, 0)
+        th.setSpacing(28)
+        menu = QWidget()
+        menu.setFixedWidth(180)
+        mv = QVBoxLayout(menu)
+        mv.setContentsMargins(0, 0, 0, 0)
+        mv.setSpacing(1)
+        self.tool_group = QButtonGroup(self)
+        group = None
+        for key, (grp, title, *_) in core.CLI_TOOLS.items():
+            if grp != group:
+                group = grp
+                if mv.count():
+                    mv.addSpacing(10)
+                g = label(grp, "faint")
+                g.setContentsMargins(10, 0, 0, 3)
+                mv.addWidget(g)
+            b = button(title, lambda _=False, k=key: self.show_tool(k), "menuitem")
+            b.setCheckable(True)
+            b.setProperty("tool", key)
+            self.tool_group.addButton(b)
+            mv.addWidget(b)
+        mv.addStretch()
+        th.addWidget(menu)
+        tv = self.tool_col = QVBoxLayout()
+        tv.setSpacing(10)
+        self.tool_title = label("", "section")
+        self.tool_desc = label("", "meta")
+        self.tool_desc.setWordWrap(True)
+        tv.addWidget(self.tool_title)
+        tv.addWidget(self.tool_desc)
+        self.tool_form = QWidget()
+        tv.addWidget(self.tool_form)
+        trow = QHBoxLayout()
+        self.tool_cmd = label("", "cmd")
+        self.tool_cmd.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        trow.addWidget(self.tool_cmd, 1)
+        self.tool_copy = button("Copy output", lambda: QApplication.clipboard().setText(self.tool_out.toPlainText()))
+        self.tool_run = button("Run", self.run_tool, "primary")
+        trow.addWidget(self.tool_copy)
+        trow.addWidget(self.tool_run)
+        tv.addLayout(trow)
+        self.tool_out = QPlainTextEdit()
+        self.tool_out.setReadOnly(True)
+        self.tool_out.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.tool_out.setPlaceholderText("Output appears here.")
+        tv.addWidget(self.tool_out, 1)
+        th.addLayout(tv, 1)
+        self.stack.addWidget(tl)
+        self.tool_key, self.tool_fields, self.tool_outputs, self.tool_running = None, {}, {}, None
+        app.bus.tool_done.connect(self.on_tool_done)
+        self.show_tool("info")
 
         # settings
         st = QWidget()
@@ -822,6 +896,125 @@ class Window(QWidget):
         self.logview.appendHtml(log_html(line))
         if at_end:
             sb.setValue(sb.maximum())
+
+    # tools
+    def show_tool(self, key):
+        if key == self.tool_key:
+            return
+        self.tool_key = key
+        _, title, desc, _, fields = core.CLI_TOOLS[key]
+        for b in self.tool_group.buttons():
+            b.setChecked(b.property("tool") == key)
+        self.tool_title.setText(title)
+        self.tool_desc.setText(desc)
+        self.tool_run.setText(core.CLI_VERB.get(key, "Run"))
+        self.show_tool_output()
+        # rebuild the form: inputs on one row, switches on the next
+        old, self.tool_form = self.tool_form, QWidget()
+        self.tool_col.replaceWidget(old, self.tool_form)
+        old.hide()  # deleteLater waits for the event loop; don't paint both forms meanwhile
+        old.deleteLater()
+        fv = QVBoxLayout(self.tool_form)
+        fv.setContentsMargins(0, 4, 0, 0)
+        fv.setSpacing(10)
+        inputs, switches = QHBoxLayout(), QHBoxLayout()
+        inputs.setSpacing(14)
+        switches.setSpacing(24)
+        self.tool_fields = {}
+        for k, name, _, kind, default, required in fields:
+            if kind == "flag":
+                w = QCheckBox(name)
+                w.setChecked(default)
+                w.toggled.connect(self.update_tool_cmd)
+                switches.addWidget(w)
+            else:
+                if isinstance(kind, tuple):
+                    w = QComboBox()
+                    w.addItems(kind)
+                    w.setCurrentText(default)
+                    w.currentTextChanged.connect(self.update_tool_cmd)
+                    w.setFixedWidth(150)
+                else:
+                    w = QLineEdit(default)
+                    w.textChanged.connect(self.update_tool_cmd)
+                    w.returnPressed.connect(self.run_tool)
+                    w.setPlaceholderText("required" if required else "optional")
+                    if kind == "int":
+                        w.setFixedWidth(120)
+                    if k == "password":
+                        w.setEchoMode(QLineEdit.Password)
+                    elif k != "user":
+                        w.setObjectName("data")  # heights, hashes, ids, IPs: mono like other real data
+                col = QVBoxLayout()
+                col.setSpacing(5)
+                col.addWidget(label(name, "cap"))
+                col.addWidget(w)
+                inputs.addLayout(col, 0 if kind == "int" or isinstance(kind, tuple) else 1)
+            w.setAccessibleName(name)
+            self.tool_fields[k] = w
+        inputs.addStretch()
+        switches.addStretch()
+        if inputs.count() > 1:
+            fv.addLayout(inputs)
+        if switches.count() > 1:
+            fv.addLayout(switches)
+        self.tool_form.setVisible(bool(fields))
+        self.update_tool_cmd()
+
+    def tool_values(self):
+        return {k: w.isChecked() if isinstance(w, QCheckBox) else w.currentText() if isinstance(w, QComboBox)
+                else w.text() for k, w in self.tool_fields.items()}
+
+    def update_tool_cmd(self, *_):
+        vals = self.tool_values()
+        if vals.get("password") not in (None, "", "-"):
+            vals["password"] = "***"  # the label is always on screen
+        try:
+            args = core.cli_argv(self.tool_key, vals)
+            self.tool_cmd.setText("p2poolv2_cli " + " ".join(a if a == "***" else shlex.quote(a) for a in args))
+        except ValueError as e:
+            self.tool_cmd.setText(str(e))
+
+    def run_tool(self):
+        if self.tool_running:
+            return
+        key = self.tool_key
+        if key in ("block", "unblock") and self.app.busy:
+            self.tool_outputs[key] = (False, f"Wait until “{self.app.job_title}” finishes: the node may be restarting.")
+            return self.show_tool_output()
+        try:
+            args = core.cli_argv(key, self.tool_values())
+        except ValueError as e:
+            self.tool_outputs[key] = (False, str(e))
+            return self.show_tool_output()
+        self.tool_running = key
+        self.tool_outputs.pop(key, None)
+        self.tool_run.setEnabled(False)
+        self.show_tool_output()
+
+        def work():
+            try:
+                ok, text = core.run_cli(args)
+            except Exception as e:  # missing binary, timeout
+                ok, text = False, str(e)
+            self.app.bus.tool_done.emit(key, ok, text)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_tool_done(self, key, ok, text):
+        self.tool_running = None
+        self.tool_run.setEnabled(True)
+        self.tool_outputs[key] = (ok, text)  # kept per tool, so switching away doesn't lose a result
+        self.show_tool_output()
+
+    def show_tool_output(self):
+        self.tool_out.clear()
+        if self.tool_running == self.tool_key:
+            return self.tool_out.setPlainText("Running…")
+        ok, text = self.tool_outputs.get(self.tool_key, (True, ""))
+        if not ok:
+            self.tool_out.appendHtml(f'<span style="color:{RED}">Failed. The message below says why.</span><br>')
+        self.tool_out.appendPlainText(text)
+        self.tool_out.verticalScrollBar().setValue(0)
 
     # config
     def load_config(self, unit, force=False):

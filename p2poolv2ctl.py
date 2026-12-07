@@ -336,6 +336,92 @@ def boot_enabled():
     return all(out(["systemctl", "--user", "is-enabled", u]) == "enabled" for u in UNITS)
 
 
+# ---------- p2poolv2_cli menu (Tools tab) ----------
+
+# field: (key, label, flag or None for positional, kind, default, required)
+# kind: int, text, flag (checkbox), or a tuple of choices; "since" is a choice turned into --start-time
+SINCE = {"Last hour": 3600, "Last 24 hours": 86400, "Last 7 days": 7 * 86400, "All time": None}
+TO = ("to", "Up to height", "--to", "int", "", False)
+CLI_TOOLS = {
+    "info": ("Share chain", "Chain info", "Tip height and hash, top candidate and total work.", ["info"], []),
+    "shares": ("Share chain", "Confirmed shares", "Confirmed share headers, newest first.", ["shares"],
+               [TO, ("num", "How many", "--num", "int", "10", True),
+                ("tx", "Include transactions", "--share-block-transactions", "flag", False, False),
+                ("merkle", "Include merkle branches", "--template-merkle-branches", "flag", False, False)]),
+    "candidates": ("Share chain", "Candidates", "Candidate shares and their uncles.", ["candidates"],
+                   [TO, ("num", "How many", "--num", "int", "10", True)]),
+    "dag": ("Share chain", "DAG view", "Every share header at each height.", ["dag"],
+            [TO, ("num", "How many heights", "--num", "int", "10", True)]),
+    "share": ("Share chain", "Look up a share", "Find a share by its blockhash or height. Fill in one of the two.",
+              ["share"], [("hash", "Blockhash", "--hash", "text", "", False),
+                          ("height", "Height", "--height", "int", "", False),
+                          ("full", "Include transactions", "--full", "flag", False, False)]),
+    "pplns": ("Share chain", "PPLNS shares", "The shares that count toward payouts.", ["pplns-shares"],
+              [("limit", "Limit", "--limit", "int", "100", True),
+               ("since", "From", "--start-time", tuple(SINCE), "All time", False)]),
+    "peers": ("Peers", "Connected peers", "Peers this node is connected to right now.", ["peers", "info"], []),
+    "blocked": ("Peers", "Blocked IPs", "IP addresses this node refuses to talk to.", ["peers", "blocked"], []),
+    "block": ("Peers", "Block an IP", "Stop talking to an IP address until P2Poolv2 restarts or you unblock it.",
+              ["peers", "block"], [("ip", "IP address", None, "text", "", True)]),
+    "unblock": ("Peers", "Unblock an IP", "Let a blocked IP address connect again.",
+                ["peers", "unblock"], [("ip", "IP address", None, "text", "", True)]),
+    "tx": ("Other", "Transaction", "Look up a transaction the node has stored.", ["transactions", "get"],
+           [("txid", "Transaction id", None, "text", "", True), ("raw", "Raw hex", "--raw", "flag", False, False)]),
+    "address": ("Other", "Share chain address", "Turn a taproot output key (the witness_program from "
+                "bitcoin-cli getaddressinfo) into a share chain address.", ["address"],
+                [("network", "Network", "--network", ("testnet4", "signet", "regtest", "main"), "testnet4", True),
+                 ("key", "Taproot output key (hex)", None, "text", "", True)]),
+    "auth": ("Other", "API credentials", "Make a username, password and HMAC for the P2Poolv2 API. "
+             "Leave the password empty to generate one.", ["gen-auth"],
+             [("user", "Username", None, "text", "", True), ("password", "Password", None, "text", "", False)]),
+}
+CLI_VERB = {"block": "Block", "unblock": "Unblock", "auth": "Generate"}
+
+
+def cli_argv(key, values, now=None):
+    """p2poolv2_cli arguments (without the binary and --config) for a Tools form. Raises ValueError."""
+    _, _, _, base, fields = CLI_TOOLS[key]
+    flags, positional = [], []
+    for k, label, flag, kind, _, required in fields:
+        v = values.get(k)
+        if kind == "flag":
+            flags += [flag] if v else []
+            continue
+        v = str(v or "").strip()
+        if k == "since":
+            if v not in SINCE:
+                raise ValueError(f"Pick one of: {', '.join(SINCE)}.")
+            secs = SINCE[v]
+            flags += [] if secs is None else [flag, str(int((now or time.time()) - secs))]
+            continue
+        if not v:
+            if required:
+                raise ValueError(f"Fill in {label.lower()}.")
+            continue
+        if kind == "int" and not (v.isascii() and v.isdigit()):
+            raise ValueError(f"{label} must be a whole number.")
+        if flag:
+            flags += [flag, v]
+        else:
+            positional.append(v)
+    if key == "auth" and str(values.get("password", "")).strip() == "-":
+        raise ValueError('A password of "-" means typing it in a terminal. Type it here, or leave it empty.')
+    if key == "share" and bool(values.get("hash", "").strip()) == bool(str(values.get("height", "")).strip()):
+        raise ValueError("Fill in either the blockhash or the height, not both.")
+    return base + flags + (["--", *positional] if positional else [])  # "--": a value can't pose as an option
+
+
+def run_cli(args, timeout=60, limit=2_000_000):
+    """Run p2poolv2_cli against the node; returns (ok, output)."""
+    # shortcut: a gen-auth password is visible in /proc while the CLI runs (a second or so); fine on a one-user desktop
+    r = subprocess.run([NODE_DIR / "p2poolv2_cli", "--config", TOML, *args], cwd=NODE_DIR, capture_output=True,
+                       text=True, errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
+    text = (r.stdout + ("\n" if r.stdout and r.stderr else "") + r.stderr).strip() or "(no output)"
+    if len(text) > limit:
+        text = text[:limit] + f"\n\n… cut at {limit:,} characters. Ask for fewer to see it all."
+    return r.returncode == 0, text
+
+
 def selftest():
     assert ver_tuple("v0.19.1") < ver_tuple("0.20.0") and ver_tuple("1.0.0") > ver_tuple("0.99.9")
     assert digest_hex("sha256:ab12") == "ab12"
@@ -346,6 +432,18 @@ def selftest():
     assert api_url('[api]\nhostname = "127.0.0.1"\nport = 46885\n') == "http://127.0.0.1:46885"
     assert api_url("") == "http://127.0.0.1:46885"
     assert api_url('[api]\nhostname = "::1"\n') == "http://[::1]:46885"
+    assert cli_argv("shares", {"num": "5", "tx": True}) == ["shares", "--num", "5", "--share-block-transactions"]
+    assert cli_argv("pplns", {"limit": "1", "since": "Last hour"}, now=7200) == \
+        ["pplns-shares", "--limit", "1", "--start-time", "3600"]
+    assert cli_argv("block", {"ip": "-h"}) == ["peers", "block", "--", "-h"]
+    assert cli_argv("auth", {"user": "me"}) == ["gen-auth", "--", "me"]
+    for key, vals in (("shares", {"num": "x"}), ("shares", {"num": "²"}), ("block", {}), ("share", {}),
+                      ("share", {"hash": "ab", "height": "1"}), ("pplns", {"limit": "1"}),
+                      ("auth", {"user": "me", "password": "-"})):
+        try:
+            cli_argv(key, vals); raise SystemExit(f"cli_argv accepted {key} {vals}")
+        except ValueError:
+            pass
     with tempfile.NamedTemporaryFile() as f:
         f.write(b"abc"); f.flush()
         assert sha256_file(f.name) == hashlib.sha256(b"abc").hexdigest()
