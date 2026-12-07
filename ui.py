@@ -1,5 +1,5 @@
 """p2poolv2ctl: frosted-glass window + tray icon. Started by p2poolv2ctl.py with no arguments."""
-import ctypes, html, math, os, re, socket, subprocess, sys, threading, time, tomllib, webbrowser
+import ctypes, datetime, html, math, os, re, socket, subprocess, sys, threading, time, tomllib, webbrowser
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject, QParallelAnimationGroup, QPoint,
@@ -18,10 +18,11 @@ ORANGE, RED, AMBER = "#F7931A", "#FF6B5B", "#F5C26B"
 GREEN, YELLOW = "#4ADE80", "#F5D04C"  # node state dots
 GLASS = QColor(20, 17, 15, 178)        # tint over KWin's blur
 GLASS_NO_BLUR = QColor(20, 17, 15, 236)
-# dot centres of the p2poolv2.org mark (16-unit viewBox). Left pair = Bitcoin Core, right pair = P2Pool.
+# dot centres of the p2poolv2.org mark (16-unit viewBox). Left pair = Bitcoin Core, right pair = P2Poolv2.
 DOTS = [((4.268, 3.679), 0), ((5.394, 10.343), 0), ((10.695, 5.605), 1), ((11.732, 12.321), 1)]
 DOT_R = 1.733
-NAMES = {"bitcoind": "Bitcoin Core", "p2poolv2": "P2Pool"}
+NAMES = {"bitcoind": "Bitcoin Core", "p2poolv2": "P2Poolv2", core.PEER_UNIT: "Peer data"}
+LOG_KEYS = ("p2poolv2", "bitcoind", core.PEER_UNIT, "job")  # order of the Logs tabs
 
 
 def _anim_factor():
@@ -294,6 +295,7 @@ def qss(sans, mono):
     QLabel#num {{ font-family: "{mono}"; font-size: 27px; font-weight: 500; }}
     QLabel#mono {{ font-family: "{mono}"; font-size: 12px; color: rgba(255,255,255,0.7); }}
     QLabel#error {{ color: {RED}; }}
+    QLabel#faint {{ color: rgba(255,255,255,0.34); font-size: 12px; }}
     QFrame#rule {{ background: rgba(255,255,255,0.09); border: none; min-height: 1px; max-height: 1px; }}
     QPushButton {{ border: 1px solid rgba(255,255,255,0.16); border-radius: 7px; padding: 6px 14px;
                    background: rgba(255,255,255,0.05); }}
@@ -386,8 +388,11 @@ class ServicePanel(QWidget):
         top.addStretch()
         self.dot = StatusDot()
         self.state = label()
-        top.addWidget(self.dot)
-        top.addWidget(self.state)
+        st_row = QHBoxLayout()
+        st_row.setSpacing(2)  # the dot widget already has room around it for its pulse ring
+        st_row.addWidget(self.dot)
+        st_row.addWidget(self.state)
+        top.addLayout(st_row)
         v.addLayout(top)
 
         stats = QHBoxLayout()
@@ -446,7 +451,7 @@ class ServicePanel(QWidget):
 
     def on_toggle(self):
         if self.toggle.text() == "Stop":  # also "activating" (crash loop waiting to restart)
-            units = ("p2poolv2", "bitcoind") if self.unit == "bitcoind" else ("p2poolv2",)
+            units = ("p2poolv2", "bitcoind") if self.unit == "bitcoind" else (self.unit,)
             self.app.run_job(f"Stopping {NAMES[self.unit]}", lambda log: core.systemctl("stop", *units, log=log))
         else:
             self.app.run_job(f"Starting {NAMES[self.unit]}", lambda log: core.systemctl("start", self.unit, log=log))
@@ -455,7 +460,7 @@ class ServicePanel(QWidget):
         st = s.get(self.unit, "unknown")
         self.active = st == "active"
         text, color = STATE_TEXT.get(st, ("Stopped", RED))
-        err = s.get("btc_err" if self.unit == "bitcoind" else "p2p_err")
+        err = s.get({"bitcoind": "btc_err", "p2poolv2": "p2p_err"}.get(self.unit, ""))
         if st == "active" and err and (self.unit == "p2poolv2" or "-28" in err or "Loading" in err or "Verifying" in err):
             text, color = "Starting up", YELLOW  # process is up, RPC/API still warming up
         self.dot.set(color, color == YELLOW)
@@ -480,6 +485,14 @@ class ServicePanel(QWidget):
                     "peers", "verified" if prog is None or prog < 0.9999 else "synced"]
             rev = core.btc_installed_rev()
             self.meta.setText(f"Build {rev[:8]} of the testnet5 branch" if rev != "?" else "Not installed yet")
+        elif self.unit == core.PEER_UNIT:
+            n, last = s.get("peer_records"), s.get("peer_last")
+            nxt = (datetime.datetime.now() + datetime.timedelta(hours=1)).strftime("%H:00")
+            vals = [f"{n:,}" if n is not None else "–",
+                    time.strftime("%H:%M", time.localtime(last)) if last else "–",
+                    nxt if self.active else "–"]
+            caps = ["records saved", "last saved", "next save"]
+            self.meta.setText(f"Saves to {core.PEER_DB.name} once an hour while P2Poolv2 runs")
         else:
             tip = s.get("tip")
             vals = [f"{tip:,}" if tip is not None else "–", str(s["p2p_peers"]) if "p2p_peers" in s else "–",
@@ -521,7 +534,7 @@ class Window(QWidget):
         head.addStretch()
         self.stack = QStackedWidget()
         group = QButtonGroup(self)
-        for i, name in enumerate(("Overview", "Configuration", "Logs")):
+        for i, name in enumerate(("Overview", "Configuration", "Logs", "Settings")):
             t = button(name, lambda _=False, i=i: self.show_page(i), "nav")
             t.setCheckable(True)
             group.addButton(t, i)
@@ -545,12 +558,17 @@ class Window(QWidget):
         o.addWidget(rule())
         o.addWidget(self.panels["p2poolv2"])
         o.addWidget(rule())
+        self.panels[core.PEER_UNIT] = ServicePanel(core.PEER_UNIT, app)
+        self.peer_section = QWidget()
+        ps = QVBoxLayout(self.peer_section)
+        ps.setContentsMargins(0, 0, 0, 0)
+        ps.setSpacing(0)
+        ps.addWidget(self.panels[core.PEER_UNIT])
+        ps.addWidget(rule())
+        self.peer_section.hide()  # shown while peer data collection is on
+        o.addWidget(self.peer_section)
         o.addStretch()
         foot = QHBoxLayout()
-        self.boot = QCheckBox("Start both nodes when the computer boots")
-        self.boot.setChecked(core.boot_enabled())
-        self.boot.toggled.connect(app.set_boot)
-        foot.addWidget(self.boot)
         foot.addStretch()
         self.checked = label("", "meta")
         foot.addWidget(self.checked)
@@ -605,11 +623,12 @@ class Window(QWidget):
         l.setSpacing(10)
         lrow = QHBoxLayout()
         self.log_group = QButtonGroup(self)
-        for i, (key, name) in enumerate((("p2poolv2", "P2Pool"), ("bitcoind", "Bitcoin Core"), ("job", "Install output"))):
+        for i, (key, name) in enumerate(zip(LOG_KEYS, ("P2Poolv2", "Bitcoin Core", "Peer data", "Install output"))):
             t = button(name, lambda _=False, k=key: self.show_log(k), "tab")
             t.setCheckable(True)
             self.log_group.addButton(t, i)
             lrow.addWidget(t)
+        self.log_group.button(LOG_KEYS.index(core.PEER_UNIT)).hide()  # shown while peer data collection is on
         lrow.addStretch()
         lrow.addWidget(label("Newest at the bottom", "meta"))
         l.addLayout(lrow)
@@ -622,8 +641,83 @@ class Window(QWidget):
         self.log_key = "p2poolv2"
         self.log_group.button(0).setChecked(True)
 
+        # settings
+        st = QWidget()
+        sv = QVBoxLayout(st)
+        sv.setContentsMargins(0, 4, 0, 0)
+        sv.setSpacing(0)
+        self.boot = QCheckBox()
+        self.boot.setAccessibleName("Start both nodes when the computer boots")
+        self.boot.setChecked(core.boot_enabled())
+        self.boot.toggled.connect(app.set_boot)
+        sv.addWidget(rule())
+        sv.addWidget(self.setting_row("Start both nodes when the computer boots",
+                                      "Bitcoin Core and P2Poolv2 start at boot, even before you log in.", self.boot)[0])
+        sv.addWidget(rule())
+        self.peer_toggle = QCheckBox()
+        self.peer_toggle.setAccessibleName("Peer data collection")
+        self.peer_toggle.toggled.connect(app.set_peer)
+        row, col = self.setting_row(
+            "Peer data collection",
+            f"Runs {core.PEER_SCRIPT.name} alongside your nodes. Once an hour it saves this node's chain info and "
+            f"peer list to {core.PEER_DB.name}, in the same folder. Nothing is sent anywhere else.", self.peer_toggle)
+        self.peer_info = label("", "faint")
+        self.peer_info.setWordWrap(True)
+        self.peer_info.setFixedWidth(560)
+        col.addWidget(self.peer_info)
+        sv.addWidget(row)
+        sv.addWidget(rule())
+        sv.addStretch()
+        self.stack.addWidget(st)
+
         self.setStyleSheet(qss(app.sans, app.mono))
         self.popup = make_popup(self)
+
+    def setting_row(self, title, desc, toggle):
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 18, 0, 18)
+        h.setSpacing(32)
+        col = QVBoxLayout()
+        col.setSpacing(5)
+        col.addWidget(label(title, "section"))
+        d = label(desc, "meta")
+        d.setWordWrap(True)
+        d.setFixedWidth(560)  # readable line length (~80 characters)
+        col.addWidget(d)
+        h.addLayout(col)
+        h.addStretch(1)
+        h.addWidget(toggle, 0, Qt.AlignTop)
+        return w, col
+
+    def set_peer_state(self, s, busy):
+        found = core.PEER_SCRIPT.exists()
+        on = s.get("peer_enabled", False)
+        if not busy:
+            self.peer_toggle.blockSignals(True)
+            self.peer_toggle.setChecked(on)
+            self.peer_toggle.blockSignals(False)
+        self.peer_toggle.setEnabled(not busy and (found or on))
+        if not found and not on:
+            text = f"{core.PEER_SCRIPT.name} isn't in {core.PEER_SCRIPT.parent}, so this can't be turned on."
+        elif not on:
+            text = "Off."
+        else:
+            text = {"active": "Running.", "failed": "Stopped after an error. See Logs, then Peer data.",
+                    "activating": "Restarting after an error."}.get(s.get(core.PEER_UNIT), "Stopped. It starts with P2Poolv2.")
+            if "peer_records" in s:
+                text += f" {s['peer_records']:,} records saved so far."
+        self.peer_info.setText(text)
+        tab = self.log_group.button(LOG_KEYS.index(core.PEER_UNIT))
+        tab.setVisible(on)
+        height = 600 + (self.peer_section.sizeHint().height() if on else 0)
+        if self.height() != height:
+            self.setFixedSize(880, height)
+        reveal(self.peer_section, on)
+        if not on and self.log_key == core.PEER_UNIT:
+            self.log_key = "p2poolv2"
+            if self.stack.currentIndex() == 2:
+                self.show_log("p2poolv2")
 
     # glass
     RADIUS = 14
@@ -641,6 +735,11 @@ class Window(QWidget):
         p.setPen(QColor(255, 255, 255, 30))  # hairline edge
         p.drawPath(path)
         p.end()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.isVisible():
+            self.blurred = enable_blur(self, QRegion(self.shape().toFillPolygon().toPolygon()))
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -702,7 +801,7 @@ class Window(QWidget):
 
     def show_log(self, key):
         self.log_key = key
-        self.log_group.button(("p2poolv2", "bitcoind", "job").index(key)).setChecked(True)
+        self.log_group.button(LOG_KEYS.index(key)).setChecked(True)
         self.logview.clear()
         if key == "job":
             self.app.stop_follow()
@@ -739,7 +838,7 @@ class Window(QWidget):
         self.editor.document().setModified(False)
         self.cfg_msg.setStyleSheet("")
         self.cfg_msg.setText(f"Changes take effect after {NAMES[unit]} restarts."
-                             + (" Restarting Bitcoin Core also restarts P2Pool." if unit == "bitcoind" else ""))
+                             + (" Restarting Bitcoin Core also restarts P2Poolv2." if unit == "bitcoind" else ""))
         self.on_modified(False)
 
     def on_modified(self, dirty):
@@ -784,7 +883,7 @@ class App:
         self.tray.setToolTip("p2poolv2ctl")
         menu = QMenu()
         self.m_btc = menu.addAction("Bitcoin Core")
-        self.m_p2p = menu.addAction("P2Pool")
+        self.m_p2p = menu.addAction("P2Poolv2")
         self.m_btc.setEnabled(False)
         self.m_p2p.setEnabled(False)
         menu.addSeparator()
@@ -859,6 +958,10 @@ class App:
         self.win.boot.setChecked(core.boot_enabled())
         self.win.boot.blockSignals(False)
 
+    def set_peer(self, on):
+        self.run_job(f"Turning {'on' if on else 'off'} peer data collection",
+                     lambda log: core.set_peer_data(on, log))
+
     # status
     def poll(self):
         if self.poll_lock.acquire(blocking=False):
@@ -876,6 +979,7 @@ class App:
         self.status = s
         for p in self.win.panels.values():
             p.set_state(s, self.busy)
+        self.win.set_peer_state(s, self.busy)
         lit = self.lit()
         self.win.mark.lit = lit
         self.win.mark.update()
@@ -883,8 +987,8 @@ class App:
         if not self.busy:
             chain = s.get("chain", "testnet5")
             self.win.sub.setText({(True, True): f"Both nodes are running on {chain}",
-                                  (True, False): "Bitcoin Core is running. P2Pool is stopped.",
-                                  (False, True): "P2Pool is running without Bitcoin Core",
+                                  (True, False): "Bitcoin Core is running. P2Poolv2 is stopped.",
+                                  (False, True): "P2Poolv2 is running without Bitcoin Core",
                                   (False, False): "Both nodes are stopped"}[lit])
         btc = "Running" if lit[0] else "Stopped"
         p2p = "Running" if lit[1] else "Stopped"
@@ -893,8 +997,8 @@ class App:
         if s.get("tip") is not None:
             p2p += f", share {s['tip']:,}"
         self.m_btc.setText(f"Bitcoin Core: {btc}")
-        self.m_p2p.setText(f"P2Pool: {p2p}")
-        self.tray.setToolTip(f"Bitcoin Core: {btc}\nP2Pool: {p2p}")
+        self.m_p2p.setText(f"P2Poolv2: {p2p}")
+        self.tray.setToolTip(f"Bitcoin Core: {btc}\nP2Poolv2: {p2p}")
 
     # updates
     def check_versions(self):
@@ -929,7 +1033,7 @@ class App:
         had = set(self.updates())
         self.versions = v
         self.win.check_btn.setEnabled(True)
-        failed = [n for k, n in (("p2p_err", "P2Pool"), ("btc_err", "Bitcoin Core")) if k in v]
+        failed = [n for k, n in (("p2p_err", "P2Poolv2"), ("btc_err", "Bitcoin Core")) if k in v]
         self.win.checked.setText(f"Couldn't reach the update server for {' and '.join(failed)}" if failed
                                  else f"Checked for updates at {time.strftime('%H:%M')}")
         ups = self.updates()
@@ -952,7 +1056,7 @@ class App:
                 reveal(p.banner, True)
             elif unit in ups:
                 if unit == "p2poolv2":
-                    p.banner_text.setText(f"P2Pool {ups[unit]} is available. You have {self.versions['p2p_cur']}.")
+                    p.banner_text.setText(f"P2Poolv2 {ups[unit]} is available. You have {self.versions['p2p_cur']}.")
                 else:
                     p.banner_text.setText(f"Bitcoin Core build {ups[unit][:8]} is available. You have {self.versions['btc_cur'][:8]}.")
                 reveal(p.banner, True)
@@ -965,15 +1069,15 @@ class App:
             notes = rel.get("body", "")
             warn = ("\n\nThese release notes mention a reset. Read them before installing."
                     if re.search(r"\breset\b", notes, re.I) else "")
-            box = QMessageBox(QMessageBox.Question, "Install P2Pool update",
-                              f"Install P2Pool {rel['tag_name']}? P2Pool restarts, and the current version is kept "
+            box = QMessageBox(QMessageBox.Question, "Install P2Poolv2 update",
+                              f"Install P2Poolv2 {rel['tag_name']}? P2Poolv2 restarts, and the current version is kept "
                               f"so it can be put back automatically if the new one fails to start.{warn}",
                               QMessageBox.Cancel, self.win)
             box.setDetailedText(notes)
             ok = box.addButton("Install update", QMessageBox.AcceptRole)
             box.exec()
             if box.clickedButton() is ok:
-                self.run_job(f"Installing P2Pool {rel['tag_name']}", lambda log: core.update_p2pool(rel, log))
+                self.run_job(f"Installing P2Poolv2 {rel['tag_name']}", lambda log: core.update_p2pool(rel, log))
         else:
             box = QMessageBox(QMessageBox.Question, "Install Bitcoin Core update",
                               "Build the newest testnet5 Bitcoin Core from source and install it? "

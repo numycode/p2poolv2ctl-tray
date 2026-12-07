@@ -5,7 +5,7 @@
   p2poolv2ctl.py update p2pool|bitcoind [--yes]
   p2poolv2ctl.py --selftest
 """
-import hashlib, json, os, shutil, subprocess, sys, tarfile, tempfile, time, tomllib, urllib.request
+import hashlib, json, os, shutil, sqlite3, subprocess, sys, tarfile, tempfile, time, tomllib, urllib.request
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
@@ -19,6 +19,11 @@ GENESIS = "00000000000008c1637e7d3252dc1c333d4546fd6fff6a474b200d674a91d497"
 GH_LATEST = "https://api.github.com/repos/p2poolv2/p2poolv2/releases/latest"
 P2POOL_ASSET = "p2poolv2_node-x86_64-unknown-linux-gnu.tar.xz"
 UNITS = ("bitcoind", "p2poolv2")
+# opt-in data collection script (written by someone else; lives next to the repo, not in it)
+PEER_SCRIPT = BASE / "peer_data.py"
+PEER_DB = BASE / "peer_logs.db"
+PEER_UNIT = "peer-data"
+PEER_UNIT_FILE = Path.home() / ".config/systemd/user" / f"{PEER_UNIT}.service"
 
 
 # ---------- core (no Qt) ----------
@@ -175,7 +180,7 @@ def update_p2pool(release, log=print):
         url = api_url(TOML.read_text())
         log("Waiting for /health …")
         if wait_healthy(url):
-            log(f"P2Pool updated to {p2pool_installed()}")
+            log(f"P2Poolv2 updated to {p2pool_installed()}")
             return
         log("Not healthy after 60 s, rolling back")
         systemctl("stop", "p2poolv2", log=log)
@@ -255,6 +260,7 @@ def status():
                      p2p_peers=len(peers) if isinstance(peers, list) else len(peers.get("peers", [])))
         except Exception as e:
             s["p2p_err"] = str(e)[:120]
+    s.update(peer_status())
     return s
 
 
@@ -274,6 +280,47 @@ def save_config(unit, text):
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text)
     os.replace(tmp, path)
+
+
+def peer_unit_text():
+    # PartOf + WantedBy p2poolv2: once enabled it starts, stops and restarts together with P2Poolv2
+    return f"""[Unit]
+Description=Peer data collection (opt-in, from p2poolv2ctl)
+After=p2poolv2.service
+PartOf=p2poolv2.service
+
+[Service]
+WorkingDirectory={PEER_SCRIPT.parent}
+ExecStart=/usr/bin/python3 -u "{PEER_SCRIPT}"
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=p2poolv2.service
+"""
+
+
+def set_peer_data(on, log=print):
+    if on:
+        if not PEER_SCRIPT.exists():
+            raise RuntimeError(f"{PEER_SCRIPT.name} is not in {PEER_SCRIPT.parent}")
+        PEER_UNIT_FILE.write_text(peer_unit_text())
+        systemctl("daemon-reload", log=log)
+        systemctl("enable", "--now", PEER_UNIT, log=log)
+    else:
+        systemctl("disable", "--now", PEER_UNIT, log=log)
+
+
+def peer_status():
+    s = {"peer_enabled": out(["systemctl", "--user", "is-enabled", PEER_UNIT]) == "enabled",
+         PEER_UNIT: unit_state(PEER_UNIT)}
+    if PEER_DB.exists():
+        try:
+            with sqlite3.connect(f"{PEER_DB.as_uri()}?mode=ro", uri=True, timeout=1) as db:
+                s["peer_records"], s["peer_last"] = db.execute("SELECT COUNT(*), MAX(time) FROM peer_logs").fetchone()
+        except sqlite3.Error:
+            pass
+    return s
 
 
 def boot_enabled():
