@@ -1,0 +1,109 @@
+# AGENTS.md
+
+Guidance for AI coding agents working in this repo. `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md`, not the link.
+
+## What this is
+
+**p2poolv2ctl** is a KDE Plasma tray app plus a CLI. It runs, configures and updates two things on one desktop:
+
+- a **testnet5 Bitcoin Core** node, built from source (Bitcoin Core PR #35861, branch `fjahr/bitcoin:2026-07-t5-draft`; no release supports testnet5 yet)
+- a **P2Poolv2** node (release binaries from `github.com/p2poolv2/p2poolv2`)
+
+Expected load: **one person on one machine**. Don't add multi-user, server or scale machinery.
+
+## Files
+
+```
+p2poolv2ctl.py   core + CLI, no Qt: paths, systemctl, status, updates, config saving, self-test
+ui.py            Qt (PySide6): layer-shell popup, tray icon, animations, styling
+assets/          bundled fonts (Inter, JetBrains Mono, OFL licences), logo mark.svg, switch SVGs
+README.md        user-facing summary
+```
+
+`ui.py` imports `p2poolv2ctl as core`. `p2poolv2ctl.py` imports `ui` only when run with no arguments or `--hidden`.
+
+## Run and test
+
+```sh
+python3 p2poolv2ctl.py --selftest            # must pass before every commit
+python3 p2poolv2ctl.py                       # tray + popup open
+python3 p2poolv2ctl.py --hidden              # tray only (what autostart runs)
+python3 p2poolv2ctl.py update p2pool [--yes] # CLI update; prints release notes and asks first
+python3 p2poolv2ctl.py update bitcoind       # fetch, rebuild, install, restart (10-20 min)
+```
+
+- The self-test (`selftest()` and `_test_p2pool_rollback()`) covers version compare, sha256, TOML/API-URL parsing, safe config save, and both P2Pool rollback paths (failed health check, failed file swap). It runs on fake files in a temp dir and never touches the real node. Add a case there when you change risky logic. There is no pytest; keep it stdlib-only.
+- **UI check without the desktop:** render offscreen and look at the PNG.
+  `QT_QPA_PLATFORM=offscreen` + `App(qapp, hidden=False)` + `app.win.grab().save(...)`. Offscreen has no blur, no layer-shell and no icon theme, so `make_popup` and `enable_blur` return False there. That's expected.
+- **Restart the running app** after changes: `pkill -f "^python3 p2poolv2ctl.py"`, then `setsid -f python3 p2poolv2ctl.py --hidden`. Anchor the pattern with `^`. An unanchored `pkill -f` also matches the shell running it.
+
+## Machine layout the code assumes
+
+Paths are constants at the top of `p2poolv2ctl.py`. `BASE` is the repo's parent folder:
+
+```
+<BASE>/                                     (currently ~/Downloads/p2poolv2ctl)
+  p2poolv2ctl-tray/                         this repo
+  p2poolv2_node-x86_64-unknown-linux-gnu/   NODE_DIR: p2poolv2, p2poolv2_cli, p2poolv2.toml, store.db, logs/, static/
+  bitcoin-t5/                               BTC_SRC: shallow git clone of the testnet5 branch
+~/.local/opt/bitcoin-t5/bin/                BTC_BIN: installed bitcoind, bitcoin-cli, REV (installed commit)
+~/.bitcoin/bitcoin.conf                     BTC_CONF (testnet5 section; RPC 127.0.0.1:38333, ZMQ hashblock 28332)
+```
+
+**Not in the repo** (machine-specific; recreate them if missing, and update them if `BASE` moves):
+
+- `~/.config/systemd/user/bitcoind.service`: `ExecStart=%h/.local/opt/bitcoin-t5/bin/bitcoind -conf=%h/.bitcoin/bitcoin.conf`, `TimeoutStopSec=600`, `Restart=on-failure`, `WantedBy=default.target`.
+- `~/.config/systemd/user/p2poolv2.service`: `Requires=`/`After=bitcoind.service`, `WorkingDirectory=<NODE_DIR>`, `Environment="P2POOL_STATIC_DIR=<NODE_DIR>/static"` (quoted, because the path may contain spaces), `ExecStart="<NODE_DIR>/p2poolv2" --config p2poolv2.toml`, `Restart=on-failure`.
+- `~/.local/share/applications/p2poolv2ctl.desktop` and `~/.config/autostart/p2poolv2ctl.desktop` (autostart adds `--hidden`). Icon id `p2poolv2ctl`, from `~/.local/share/icons/hicolor/scalable/apps/p2poolv2ctl.svg`.
+- User lingering is on (`loginctl enable-linger`), so both services start at boot without a login.
+
+`Requires=` matters: starting `p2poolv2` also starts `bitcoind`, and stopping or restarting `bitcoind` also stops or restarts `p2poolv2`. Code relies on this. For example, "Restart Bitcoin Core" only restarts `bitcoind`.
+
+## Safety rules (don't weaken these)
+
+These protect a running mining node. Keep each of them when you refactor:
+
+- **Updates verify before they touch anything.** P2Pool assets are checked against the GitHub API `digest` (`sha256:...`). A missing digest is an error, not a skip. Tarballs are extracted with `filter="data"`.
+- **Bitcoin Core builds before it stops anything.** A failed build costs no downtime.
+- **Genesis guard:** `update_bitcoind` refuses to install if `GENESIS` is no longer in `src/kernel/chainparams.cpp`. An upstream chain swap must never deploy silently.
+- **Rollback** (both updaters): if the file swap throws, or the new version doesn't come up (P2Pool `/health` within 60 s; bitcoind RPC within 180 s), restore and restart. `restore()` only puts back what *this run* saved (the `saved` list or the `moved` flag), never a stale `.prev`.
+- **Config saves** (`save_config`): validate TOML before writing, keep `<file>.bak`, write via temp file + `os.replace`. `bitcoin.conf` is not validated.
+- The Bitcoin branch is **force-pushed** on rebases. Use `git fetch --depth 1 origin <branch>` + `reset --hard FETCH_HEAD`, never `git pull`. Compare the remote head against `BTC_BIN/REV` (the installed commit), not against the source checkout.
+- Never print or commit `p2poolv2.toml` / `bitcoin.conf` contents. They hold the RPC password.
+
+## UI architecture (`ui.py`)
+
+- **Threads:** blocking work (systemctl, bitcoin-cli, HTTP, git, builds, `journalctl -f`) runs in `threading.Thread`. Results come back to the UI thread **only** through `Bus` signals (`status`, `versions`, `job_log`, `job_done`, `follow_line`). Never touch widgets from a worker thread.
+- **Polling:** `status()` every 5 s, guarded by `poll_lock` so polls never overlap. Version check every 30 min (GitHub allows 60 unauthenticated calls an hour).
+- **Jobs:** `App.run_job(title, fn)` runs one action at a time. `fn(log)` receives a line logger, and `self.busy` disables action buttons. A job title starting with `"Installing <Name>"` drives the banner progress state, so keep that prefix.
+- **Popup, not window:** `make_popup()` turns the window into a **layer-shell** surface (LayerShellQt via `ctypes`, anchored bottom-right, exclusive zone 0 so it sits above the panel, keyboard OnDemand). It must run after `winId()` and **before the first show**. It closes on Escape, on a tray click, or when activation moves to another app (`_dismiss_if_elsewhere`). It stays open while one of our own modal dialogs is active. `dismissed_at` stops the tray click that dismissed it from reopening it.
+- **Blur:** `enable_blur()` calls `KWindowEffects::enableBlurBehind` from `libKF6WindowSystem` via `ctypes`, with the rounded window shape as the region. Re-apply it on show.
+- **ctypes + C++ mangled symbols:** this only works because PySide6 is **Fedora's RPM** (`python3-pyside6`), linked against the same system Qt as KDE. A pip PySide6 bundles its own Qt and would crash here. Both helpers return False instead of raising, and the app still works without blur or layer-shell (for example offscreen or on X11).
+- **Single instance:** a `QLocalServer` named `p2poolv2ctl-<uid>`. A second launch sends `show` (or `hidden`) to the first and exits.
+- **Status colours:** dots are GREEN = running, YELLOW = starting, stopping, restarting, or "active" while RPC/API is still warming up (bitcoind error `-28`/Loading/Verifying, P2Pool API not answering), RED = stopped or failed. The header and tray logo dots are orange (lit) or grey. Left pair = Bitcoin Core, right pair = P2Pool. Fully lit, it is exactly the p2poolv2.org mark.
+- The Start/Stop button decides by its own label (`toggle.text() == "Stop"`), because systemd reports a crash-looping unit as `activating`.
+
+## Design system (keep it consistent)
+
+- **Brand:** p2poolv2.org. Orange `#F7931A` marks "lit/primary" (logo dots, primary buttons, the toggle, highlights), never decoration. Text is white at 0.92 / 0.55 / 0.32.
+- **Glass:** window tint `GLASS` over KWin blur, or `GLASS_NO_BLUR` when blur is unavailable. Hairline rules (`QFrame#rule`) separate sections. No cards with drop shadows.
+- **Type:** Inter for UI, JetBrains Mono only for real data (heights, hashes, versions, config, logs). Both are loaded from `assets/` with `QFontDatabase`. Don't depend on system fonts.
+- **Copy:** sentence case, plain verbs, no all-caps labels, no "→" in buttons. A button says what happens ("Install update", "Save and restart"), and the result message reuses the same verb.
+- **Styling** lives in `qss()` and is applied to the window only, not the app. Dialogs (`QMessageBox`) stay native Breeze. `QMenu` inside the window has an explicit solid style, because the window's `background: transparent` would otherwise leak into menus.
+- **Motion** responds to something the user did or the nodes did: sliding tab `Pill`, page `rise_in`, `StatusDot` colour fade and pulse, `flash` on a new block or share, banner `reveal`, logo pulse during installs. All durations go through `ms()`, which scales by KDE's `AnimationDurationFactor` (0 turns animations off). Don't add ambient or looping decoration.
+- Focus rings are for keyboard users only: `button()` sets `Qt.TabFocus`.
+
+## Conventions
+
+- Smallest change that fully works. Stdlib + PySide6 only, no new dependencies.
+- Keep `p2poolv2ctl.py` free of Qt imports, so the CLI and self-test run headless.
+- Comments explain *why* in one line. A known limit gets `# shortcut: <limit>, <when to upgrade>`.
+- Run `--selftest` and an offscreen render before committing UI changes. For popup or blur behaviour, check on the real Wayland session.
+- Commits: imperative subject, body explains why. Don't push or merge unless asked.
+
+## Domain notes
+
+- **Testnet5:** BIP 95, final genesis mined 2026-11-14. P2P port 18353, peers `lapis.erisian.com.au:18353`. P2Pool share addresses use testnet4 formats (`tb1...`, `tp2pool1...`).
+- **P2Pool API** (`[api]` in `p2poolv2.toml`, default 127.0.0.1:46885): `/health`, `/chain_info`, `/peers`, `/found_blocks`, `/metrics`, and `/dashboard` (needs `P2POOL_STATIC_DIR`).
+- P2Pool releases can **reset the share chain** (v0.18.0 did). The UI shows release notes before installing and warns when they mention "reset". Never auto-install P2Pool updates.
+- `p2poolv2_cli` is useful for debugging: `--config p2poolv2.toml info|peers info|shares ...`.
