@@ -72,7 +72,7 @@ These protect a running mining node. Keep each of them when you refactor:
 - **Bitcoin Core builds before it stops anything.** A failed build costs no downtime.
 - **Genesis guard:** `update_bitcoind` refuses to install if `GENESIS` is no longer in `src/kernel/chainparams.cpp`. An upstream chain swap must never deploy silently.
 - **Rollback** (both updaters): if the file swap throws, or the new version doesn't come up (P2Poolv2 `/health` within 60 s; bitcoind RPC within 180 s), restore and restart. `restore()` only puts back what *this run* saved (the `saved` list or the `moved` flag), never a stale `.prev`.
-- **Config saves** (`save_config`): validate TOML before writing, keep `<file>.bak`, write via temp file + `os.replace`. `bitcoin.conf` is not validated.
+- **Config saves** (`save_config`): validate TOML before writing, keep `<file>.bak`, write via temp file + `os.replace`. The temp file gets the original's mode (new files 0600), so a save never makes the RPC password world-readable. `bitcoin.conf` is not validated.
 - The Bitcoin branch is **force-pushed** on rebases. Use `git fetch --depth 1 origin <branch>` + `reset --hard FETCH_HEAD`, never `git pull`. Compare the remote head against `BTC_BIN/REV` (the installed commit), not against the source checkout.
 - Never print or commit `p2poolv2.toml` / `bitcoin.conf` contents. They hold the RPC password.
 

@@ -52,7 +52,9 @@ def unit_state(unit):
 
 def api_url(toml_text):
     api = tomllib.loads(toml_text).get("api", {})
-    return f"http://{api.get('hostname', '127.0.0.1')}:{api.get('port', 46885)}"
+    host = str(api.get('hostname', '127.0.0.1'))
+    host = f"[{host}]" if ":" in host else host  # IPv6 literals need brackets in a URL
+    return f"http://{host}:{api.get('port', 46885)}"
 
 
 def http_json(url, timeout=5):
@@ -65,7 +67,8 @@ def btc_cli(*args, timeout=10):
     r = subprocess.run([BTC_BIN / "bitcoin-cli", f"-conf={BTC_CONF}", *args],
                        capture_output=True, text=True, timeout=timeout)
     if r.returncode:
-        raise RuntimeError((r.stderr or r.stdout).strip().splitlines()[-1])
+        lines = (r.stderr or r.stdout).strip().splitlines()
+        raise RuntimeError(lines[-1] if lines else f"bitcoin-cli exited with {r.returncode}")
     return json.loads(r.stdout) if r.stdout.strip()[:1] in "{[" else r.stdout.strip()
 
 
@@ -130,7 +133,9 @@ def update_p2pool(release, log=print):
             a = assets[name]
             dest = tmp / name
             log(f"Downloading {name} ({tag})")
-            urllib.request.urlretrieve(a["browser_download_url"], dest)
+            req = urllib.request.Request(a["browser_download_url"], headers={"User-Agent": "p2poolv2ctl"})
+            with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:  # timeout: a stall must not hang the job
+                shutil.copyfileobj(r, f)
             got, want = sha256_file(dest), digest_hex(a.get("digest"))
             if got != want:
                 raise RuntimeError(f"sha256 mismatch for {name}: {got} != {want}")
@@ -210,9 +215,9 @@ def update_bitcoind(log=print):
 
     prev, moved = BTC_BIN.with_name("bin.prev"), False
 
-    def restore():  # only if this run moved the old build aside
+    def restore():  # only puts back what this run moved aside; a first install is removed
+        shutil.rmtree(BTC_BIN, ignore_errors=True)
         if moved:
-            shutil.rmtree(BTC_BIN, ignore_errors=True)
             prev.rename(BTC_BIN)
 
     systemctl("stop", "p2poolv2", "bitcoind", log=log)
@@ -278,7 +283,11 @@ def save_config(unit, text):
     if path.exists():
         shutil.copy2(path, path.with_name(path.name + ".bak"))
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600  # holds the RPC password
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)  # umask may have narrowed it; never widen beyond the original
     os.replace(tmp, path)
 
 
@@ -336,6 +345,7 @@ def selftest():
         pass
     assert api_url('[api]\nhostname = "127.0.0.1"\nport = 46885\n') == "http://127.0.0.1:46885"
     assert api_url("") == "http://127.0.0.1:46885"
+    assert api_url('[api]\nhostname = "::1"\n') == "http://[::1]:46885"
     with tempfile.NamedTemporaryFile() as f:
         f.write(b"abc"); f.flush()
         assert sha256_file(f.name) == hashlib.sha256(b"abc").hexdigest()
@@ -346,6 +356,9 @@ def selftest():
         save_config("p2poolv2", "a = 1\n")
         save_config("p2poolv2", "a = 2\n")
         assert (d / "c.toml").read_text() == "a = 2\n" and (d / "c.toml.bak").read_text() == "a = 1\n"
+        assert (d / "c.toml").stat().st_mode & 0o777 == 0o600, "new config must not be world-readable"
+        os.chmod(d / "c.toml", 0o640); save_config("p2poolv2", "a = 2\n")
+        assert (d / "c.toml").stat().st_mode & 0o777 == 0o640, "save must keep the file's mode"
         try:
             save_config("p2poolv2", "a = = broken"); raise SystemExit("bad toml was saved")
         except ValueError:
@@ -413,7 +426,7 @@ def cli(argv):
     if argv[:1] == ["update"] and argv[1:2] == ["p2pool"]:
         rel = p2pool_latest()
         cur = p2pool_installed()
-        print(f"installed {cur}, latest {rel['tag_name']}\n\n{rel.get('body', '')[:3000]}\n")
+        print(f"installed {cur}, latest {rel['tag_name']}\n\n{(rel.get('body') or '')[:3000]}\n")
         if "--yes" not in argv and input("Install? [y/N] ").lower() != "y":
             return
         return update_p2pool(rel)

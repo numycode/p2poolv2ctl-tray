@@ -282,6 +282,7 @@ class Bus(QObject):
     versions = Signal(dict)
     job_log = Signal(str)
     job_done = Signal(str, bool)
+    boot_done = Signal(str, bool)  # error text ("" if fine), boot enabled now
     follow_line = Signal(int, str)
 
 
@@ -474,6 +475,8 @@ class ServicePanel(QWidget):
         self.restart.setEnabled(not busy and self.active)
         self.install.setEnabled(not busy)
 
+        if self.unit == "bitcoind" and s.get("chain") not in (None, "testnet5") and not err:
+            err = f"Bitcoin Core is on {s['chain']}, not testnet5. Check bitcoin.conf."
         self.error.setText(err or "")
         self.error.setVisible(bool(err))
         if self.unit == "bitcoind":
@@ -896,6 +899,7 @@ class App:
             a = QAction(text, menu)
             a.triggered.connect(fn)
             menu.addAction(a)
+        self.m_jobs = menu.actions()[-2:]  # Start/Stop both: greyed out while a job runs
         menu.addSeparator()
         q = QAction("Quit p2poolv2ctl", menu)
         q.triggered.connect(qapp.quit)
@@ -908,6 +912,7 @@ class App:
         self.bus.versions.connect(self.on_versions)
         self.bus.job_log.connect(self.on_job_log)
         self.bus.job_done.connect(self.on_job_done)
+        self.bus.boot_done.connect(self.on_boot_done)
         self.bus.follow_line.connect(lambda gen, line: gen == self.follow_gen and self.win.append_log(line))
 
         self.poll_lock = threading.Lock()
@@ -950,14 +955,25 @@ class App:
         return f"stratum+tcp://{host}:{port}"
 
     def set_boot(self, on):
-        try:
-            subprocess.run(["systemctl", "--user", "enable" if on else "disable", *core.UNITS],
-                           check=True, capture_output=True, timeout=15)
-        except Exception as e:
-            QMessageBox.warning(self.win, "Start at boot", f"Could not change it: {e}")
+        self.win.boot.setEnabled(False)
+
+        def work():  # systemctl can be slow; keep it off the UI thread
+            err = ""
+            try:
+                subprocess.run(["systemctl", "--user", "enable" if on else "disable", *core.UNITS],
+                               check=True, capture_output=True, timeout=15)
+            except Exception as e:
+                err = str(e)
+            self.bus.boot_done.emit(err, core.boot_enabled())
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_boot_done(self, err, enabled):
+        if err:
+            QMessageBox.warning(self.win, "Start at boot", f"Could not change it: {err}")
         self.win.boot.blockSignals(True)
-        self.win.boot.setChecked(core.boot_enabled())
+        self.win.boot.setChecked(enabled)
         self.win.boot.blockSignals(False)
+        self.win.boot.setEnabled(True)
 
     def set_peer(self, on):
         self.run_job(f"Turning {'on' if on else 'off'} peer data collection",
@@ -978,6 +994,8 @@ class App:
 
     def on_status(self, s):
         self.status = s
+        for a in self.m_jobs:
+            a.setEnabled(not self.busy)
         for p in self.win.panels.values():
             p.set_state(s, self.busy)
         self.win.set_peer_state(s, self.busy)
@@ -1067,7 +1085,7 @@ class App:
     def install(self, unit):
         if unit == "p2poolv2":
             rel = self.versions["release"]
-            notes = rel.get("body", "")
+            notes = rel.get("body") or ""  # GitHub sends null for an empty description
             warn = ("\n\nThese release notes mention a reset. Read them before installing."
                     if re.search(r"\breset\b", notes, re.I) else "")
             box = QMessageBox(QMessageBox.Question, "Install P2Poolv2 update",
