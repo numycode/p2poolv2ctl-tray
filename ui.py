@@ -874,6 +874,7 @@ class App:
         self.bus = Bus()
         self.busy, self.job_title = False, ""
         self.status, self.versions, self.job_lines = {}, {}, []
+        self.sub_hold = 0.0
         self.follow_gen, self.follow_proc = 0, None
         self.pulse_t = 0.0
         self.dismissed_at = 0.0
@@ -984,9 +985,9 @@ class App:
         self.win.mark.lit = lit
         self.win.mark.update()
         self.tray.setIcon(mark_icon(lit))
-        if not self.busy:
-            chain = s.get("chain", "testnet5")
-            self.win.sub.setText({(True, True): f"Both nodes are running on {chain}",
+        if not self.busy and time.monotonic() >= self.sub_hold:
+            # all good says nothing: the subtitle only speaks up when something is off
+            self.win.sub.setText({(True, True): "",
                                   (True, False): "Bitcoin Core is running. P2Poolv2 is stopped.",
                                   (False, True): "P2Poolv2 is running without Bitcoin Core",
                                   (False, False): "Both nodes are stopped"}[lit])
@@ -1123,6 +1124,7 @@ class App:
         self.t_pulse.stop()
         self.win.mark.alpha = 1.0
         self.win.sub.setText(msg if not ok else f"{msg}: done")
+        self.sub_hold = time.monotonic() + 6  # keep the result readable past the poll that follows
         self.win.on_modified(self.win.editor.document().isModified())
         if not self.win.isVisible() or not ok:
             self.tray.showMessage("p2poolv2ctl", msg if not ok else f"{msg}: done", mark_icon(self.lit()), 6000)

@@ -60,7 +60,7 @@ Paths are constants at the top of `p2poolv2ctl.py`. `BASE` is the repo's parent 
 - User lingering is on (`loginctl enable-linger`), so both services start at boot without a login.
 - `~/.config/systemd/user/peer-data.service` is **written by the app** (`peer_unit_text()`) when the user turns on *Peer data collection* in Settings. It runs `<BASE>/peer_data.py` with `python3 -u` (unbuffered, so output reaches journald live), `WorkingDirectory=<BASE>` (its `peer_logs.db` lands there), with `PartOf=` + `WantedBy=p2poolv2.service`, so once enabled it starts, stops and restarts with P2Poolv2. Turning it off disables it.
 
-**Peer data collection is opt-in.** `peer_data.py` was written by someone else, lives next to the repo (not in it), and must not be committed, edited or enabled without the user asking. It only queries the local node and writes a local SQLite file. Known issue (not fixed, because it's not our file): `api_nodes = ["127.0.0.1"]` has no port, so it queries port 80 and stores the placeholder `0x61000073` instead of data. The fix is `"127.0.0.1:46885"`. Ask the user before changing it.
+**Peer data collection is opt-in.** `peer_data.py` was written by someone else, lives next to the repo (not in it), and must not be committed, edited or enabled without the user asking. It only queries the local node and writes a local SQLite file. It queries the API at `127.0.0.1:46885` (`api_nodes`). Until 2026-12-06 it had no port and saved the placeholder `0x61000073`, so rows from before then hold no data.
 
 `Requires=` matters: starting `p2poolv2` also starts `bitcoind`, and stopping or restarting `bitcoind` also stops or restarts `p2poolv2`. Code relies on this. For example, "Restart Bitcoin Core" only restarts `bitcoind`.
 
