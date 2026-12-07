@@ -6,13 +6,15 @@ A KDE tray app for running a testnet5 [P2Poolv2](https://github.com/p2poolv2/p2p
 
 - Start, stop and restart both nodes (systemd user services `bitcoind` and `p2poolv2`)
 - First-run setup that installs and configures both nodes
-- Start at boot
+- Start at boot (both nodes start before you log in) and show in the tray at login, each a toggle in Settings
 - Edit `p2poolv2.toml` and `bitcoin.conf` (TOML is validated; a `.bak` is kept)
 - Live logs from journald
 - Tools tab: a menu for `p2poolv2_cli` (chain info, shares, share lookup, PPLNS, peers, block/unblock IPs, transactions, addresses, API credentials)
 - Detects new P2Poolv2 releases and new commits on the testnet5 Bitcoin Core branch, with one-click install (sha256-verified, automatic rollback if the new version doesn't come up)
 
 ## Install (Fedora)
+
+Packages for Fedora 44, 45 and rawhide (x86_64 and aarch64) are built in the [numycode/p2poolv2ctl COPR repo](https://copr.fedorainfracloud.org/coprs/numycode/p2poolv2ctl/):
 
 ```sh
 sudo dnf copr enable numycode/p2poolv2ctl
@@ -21,7 +23,9 @@ sudo dnf install p2poolv2ctl
 
 Open **p2poolv2ctl** from the app menu. On first run it offers to set everything up: enter the testnet address your rewards should go to, and it downloads P2Poolv2, builds Bitcoin Core for testnet5 from source (10 to 20 minutes, about 3 GB), writes both configs with a fresh RPC password, and starts both nodes as systemd user services. Anything you already have is kept.
 
-Updates to the app arrive through `dnf upgrade` or Discover. Updates to the nodes show up inside the app.
+Updates to the app arrive through `dnf upgrade` or Discover. Updates to the nodes show up inside the app: P2Poolv2 releases are checked against their sha256 and show their release notes first, Bitcoin Core is rebuilt before anything is stopped, and both roll back if the new version doesn't come up.
+
+`sudo dnf remove p2poolv2ctl` removes the app only. Your nodes, chain data, configs and systemd units stay, and the nodes keep running.
 
 It assumes KDE Plasma (the tray and the frosted popup), systemd, and testnet5.
 
@@ -43,7 +47,20 @@ python3 p2poolv2ctl.py update p2pool|bitcoind
 python3 p2poolv2ctl.py --selftest
 ```
 
-Paths live in `~/.config/p2poolv2ctl/paths.toml` (keys `node_dir`, `btc_src`, `btc_bin`, `btc_conf`). Anything unset goes under `~/.local/share/p2poolv2ctl`, so point the keys at your folders if you already run the nodes.
+Only one copy runs at a time: launching a second one just opens the first. Quit the installed app before running a checkout. Turning on *Show in the tray at login* points autostart at whichever copy you turned it on from.
+
+### Already running the nodes?
+
+Tell the app where they are in `~/.config/p2poolv2ctl/paths.toml` before the first launch. Unset keys go under `~/.local/share/p2poolv2ctl`:
+
+```toml
+node_dir = "~/p2poolv2"                # p2poolv2, p2poolv2_cli, p2poolv2.toml
+btc_src = "~/src/bitcoin-t5"           # git checkout of the testnet5 branch
+btc_bin = "~/.local/opt/bitcoin-t5/bin" # bitcoind and bitcoin-cli
+btc_conf = "~/.bitcoin/bitcoin.conf"
+```
+
+Setup then only adds what's missing. It never changes an existing config or unit file; if `bitcoin.conf` has no `[testnet5]` section, it shows the lines to add.
 
 ## Credits
 

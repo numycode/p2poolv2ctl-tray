@@ -40,7 +40,8 @@ python3 p2poolv2ctl.py setup <address>       # first run, what the Set up panel 
 - The self-test (`selftest()`, `_test_p2pool_rollback()`, `_test_setup_pieces()`) covers version compare, sha256, TOML/API-URL parsing, safe config save, both P2Poolv2 rollback paths (failed health check, failed file swap), the Tools form, `paths.toml`, the setup config templates, unit texts and `setup_needed()`. The RPM's `%check` runs it too. It runs on fake files in a temp dir and never touches the real node. Add a case there when you change risky logic. There is no pytest; keep it stdlib-only.
 - **UI check without the desktop:** render offscreen and look at the PNG.
   `QT_QPA_PLATFORM=offscreen` + `App(qapp, hidden=False)` + `app.win.grab().save(...)`. Offscreen has no blur, no layer-shell and no icon theme, so `make_popup` and `enable_blur` return False there. That's expected.
-- **Restart the running app** after changes: `pkill -f "^python3 p2poolv2ctl.py"`, then `setsid -f python3 p2poolv2ctl.py --hidden`. Anchor the pattern with `^`. An unanchored `pkill -f` also matches the shell running it.
+- **The user's tray app is the installed COPR package** (`/usr/bin/p2poolv2ctl` → `/usr/bin/python3 /usr/share/p2poolv2ctl/p2poolv2ctl.py --hidden`), not this checkout. Only one copy runs per user (see *Single instance*), so a checkout launched while it runs just opens the installed one. To try checkout changes: `pkill -f "^/usr/bin/python3 /usr/share/p2poolv2ctl/"`, run `setsid -f python3 p2poolv2ctl.py --hidden`, and when done kill it the same way and start `setsid -f /usr/bin/p2poolv2ctl --hidden` again. Anchor `pkill -f` patterns with `^`. An unanchored one also matches the shell running it.
+- **Don't toggle *Show in the tray at login* from a checkout** on the user's machine: `set_autostart` writes the `Exec` of whichever copy runs it, so autostart would point at the checkout.
 - **Test scripts that build `App()` are live apps.** Each one adds a real tray icon and acts on the real systemd units, so the user's clicks can land in your copy instead of the real app. Patch the `core` functions they call, keep them short-lived, and kill them when you're done.
 
 ## Paths, setup and services
@@ -55,7 +56,7 @@ btc_conf     ~/.bitcoin/bitcoin.conf                  BTC_CONF (testnet5 section
 peer_script  (unset)                                  opt-in peer data script; its Settings row only shows when set
 ```
 
-The original machine (set up by hand before packaging) points every key at its old folders under `~/Downloads/p2poolv2ctl`. Don't move them.
+The original machine (set up by hand before packaging, now running the COPR package) points every key at its old folders under `~/Downloads/p2poolv2ctl` and `~/.local/opt/bitcoin-t5/bin`. Don't move them.
 
 **First-run setup** (`setup()`, the Overview *Set up* panel while `setup_needed()`): config templates (`bitcoin_conf_text`, `p2pool_toml_text`, fresh RPC password, mode 0600, written only if absent) → P2Poolv2 release via `fetch_release()` (shared with `update_p2pool`) → `build_bitcoind()` + `install_bitcoin_bins()` (shared with `update_bitcoind`) → unit files → `set_boot(True)` → start, wait for `/health`. Every step skips what's already there, so a failed setup is fixed by running it again. It never edits an existing config or unit.
 
@@ -110,8 +111,10 @@ These protect a running mining node. Keep each of them when you refactor:
 
 - **Format:** an RPM in the COPR repo `numycode/p2poolv2ctl`. Not Flatpak: the app runs `systemctl --user`, `journalctl` and compilers on the host, and calls system KDE libraries through ctypes, which needs Fedora's own PySide6. Not pip, for the same reason.
 - `p2poolv2ctl.spec`: `Requires` the libraries `ui.py` loads (`python3-pyside6`, `kf6-kwindowsystem`, `layer-shell-qt`), `Recommends` the Bitcoin Core build dependencies. Keep both lists in step with the code.
-- **COPR** builds on every `v*` tag through a GitHub webhook, using the `make srpm` method (`.copr/Makefile`: `git archive` + `rpmbuild -bs`). It fails if the spec `Version` differs from `__version__`.
-- **Release routine:** bump `__version__` in `p2poolv2ctl.py`, `Version` and `%changelog` in the spec, and `<release>` in the metainfo. Commit, tag `vX.Y.Z`, push the tag. dnf and Discover offer the update.
+- **COPR project** `numycode/p2poolv2ctl` (id 276722), chroots fedora-44, fedora-45 and fedora-rawhide, each x86_64 and aarch64. One SCM package, `p2poolv2ctl`: clone URL `https://github.com/numycode/p2poolv2ctl-tray`, method `make_srpm` (`.copr/Makefile`: `git archive HEAD` + `rpmbuild -bs`), webhook rebuild on. The SRPM step fails if the spec `Version` differs from `__version__`. The RPM's `%check` runs the self-test, `desktop-file-validate` and `appstream-util validate-relax`.
+- **Webhook:** a GitHub repo hook sends only `create` events (new tags) to COPR's GitHub webhook URL with `/p2poolv2ctl/` appended (needed because the tags are `vX.Y.Z`, not `p2poolv2ctl-X.Y.Z`). Branch pushes, docs-only commits included, do **not** build, and nothing is published until a tag. The URL holds a secret: never print or commit it; it's on the COPR project's *Integrations* page.
+- **copr-cli** uses the token in `~/.config/copr` (keep it 0600; it expires, renew it at copr.fedorainfracloud.org/api). Manual build of the default branch: `copr-cli build-package p2poolv2ctl --name p2poolv2ctl`, then `copr-cli watch-build <id>`.
+- **Release routine:** bump `__version__` in `p2poolv2ctl.py`, `Version` and `%changelog` in the spec, and add a `<release>` in the metainfo, with today's date. Run `--selftest`, commit and push. Then `git tag -a vX.Y.Z -m "p2poolv2ctl X.Y.Z"` and `git push origin vX.Y.Z`; that starts the COPR build. When it's green, dnf and Discover offer the update. On this machine: `sudo dnf upgrade p2poolv2ctl`, then restart the tray app.
 - **Test a build locally** in a clean container: `podman run --rm -v <dir>:/work:Z registry.fedoraproject.org/fedora:45`, then `dnf builddep` + `rpmbuild -ba` on a tarball of `git ls-files`.
 
 ## Conventions
