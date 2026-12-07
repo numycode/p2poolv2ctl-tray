@@ -3,7 +3,7 @@ import ctypes, html, math, os, re, socket, subprocess, sys, threading, time, tom
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject, QParallelAnimationGroup, QPoint,
-                            QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal)
+                            QPointF, QPropertyAnimation, QRectF, Qt, QTimer, QVariantAnimation, Signal)
 from PySide6.QtGui import (QAction, QColor, QFontDatabase, QIcon, QPainter, QPainterPath, QPixmap, QRegion,
                            QSyntaxHighlighter, QTextCharFormat, QFont)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -40,19 +40,6 @@ EASE = QEasingCurve.OutCubic
 
 def ms(d):
     return int(d * ANIM)
-
-
-def tinted(icon, size, color="#FFFFFF"):
-    pm = icon.pixmap(size, size)
-    out = QPixmap(pm.size())
-    out.setDevicePixelRatio(pm.devicePixelRatio())
-    out.fill(Qt.transparent)
-    p = QPainter(out)
-    p.drawPixmap(0, 0, pm)
-    p.setCompositionMode(QPainter.CompositionMode_SourceIn)
-    p.fillRect(out.rect(), QColor(color))
-    p.end()
-    return QIcon(out)
 
 
 def flash(lbl):
@@ -209,6 +196,48 @@ def lan_ip():
         s.close()
 
 
+def make_popup(win):
+    """Make the window a layer-shell surface anchored bottom-right, above the panel, like Plasma's popups."""
+    if QApplication.platformName() != "wayland":
+        return False
+    try:
+        import shiboken6
+        L = ctypes.CDLL("libLayerShellQtInterface.so.6")
+        get = L._ZN12LayerShellQt6Window3getEP7QWindow
+        get.restype, get.argtypes = ctypes.c_void_p, [ctypes.c_void_p]
+        anchors = L._ZN12LayerShellQt6Window10setAnchorsE6QFlagsINS0_6AnchorEE
+        margins = L._ZN12LayerShellQt6Window10setMarginsERK8QMargins
+        keyboard = L._ZN12LayerShellQt6Window24setKeyboardInteractivityENS0_21KeyboardInteractivityE
+        anchors.argtypes = keyboard.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        margins.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        win.winId()  # creates the QWindow; its Wayland role is assigned at first show, so this must come first
+        lw = get(shiboken6.getCppPointer(win.windowHandle())[0])
+        if not lw:
+            return False
+        anchors(lw, 2 | 8)  # AnchorBottom | AnchorRight; exclusive zone 0 keeps it clear of the panel
+        win._margins = (ctypes.c_int * 4)(0, 0, 10, 10)  # left, top, right, bottom; kept alive
+        margins(lw, ctypes.addressof(win._margins))
+        keyboard(lw, 2)  # OnDemand: focus when shown or clicked, so clicking elsewhere deactivates it
+        return True
+    except Exception:
+        return False
+
+
+def rise_in(w):
+    """Fade a widget in while it eases up a few pixels."""
+    if not ANIM:
+        return
+    eff = QGraphicsOpacityEffect(w)
+    w.setGraphicsEffect(eff)
+    end = w.pos()
+    grp = QParallelAnimationGroup(w)
+    grp.addAnimation(QPropertyAnimation(eff, b"opacity", duration=ms(260), easingCurve=EASE, startValue=0.0, endValue=1.0))
+    grp.addAnimation(QPropertyAnimation(w, b"pos", duration=ms(320), easingCurve=EASE,
+                                        startValue=end + QPoint(0, 14), endValue=end))
+    grp.finished.connect(lambda: w.setGraphicsEffect(None))
+    grp.start(QAbstractAnimation.DeleteWhenStopped)
+
+
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT[\d:.]+Z?)\s*")
 
@@ -283,14 +312,6 @@ def qss(sans, mono):
     QPushButton#nav {{ border: none; background: transparent; color: rgba(255,255,255,0.55); padding: 6px 12px; }}
     QPushButton#nav:hover, QPushButton#nav:checked {{ color: #FFFFFF; }}
     QPushButton#nav:focus {{ border: 1px solid rgba(255,255,255,0.6); }}
-    QPushButton#win {{ border: none; background: rgba(255,255,255,0.08); border-radius: 16px; padding: 0; }}
-    QPushButton#win:hover {{ background: rgba(255,255,255,0.18); }}
-    QPushButton#win:pressed {{ background: rgba(255,255,255,0.2); }}
-    QPushButton#win:focus {{ border: 1px solid rgba(255,255,255,0.6); }}
-    QPushButton#winclose {{ border: none; background: rgba(255,255,255,0.08); border-radius: 16px; padding: 0; }}
-    QPushButton#winclose:hover {{ background: #E5484D; }}
-    QPushButton#winclose:pressed {{ background: #C8373C; }}
-    QPushButton#winclose:focus {{ border: 1px solid rgba(255,255,255,0.6); }}
     QFrame#banner {{ background: rgba(247,147,26,0.10); border: 1px solid rgba(247,147,26,0.38); border-radius: 10px; }}
     QPlainTextEdit {{ font-family: "{mono}"; font-size: 12px; color: rgba(255,255,255,0.74);
                       background: rgba(0,0,0,0.30); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px;
@@ -477,14 +498,11 @@ class Window(QWidget):
         super().__init__()
         self.app = app
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setWindowFlag(Qt.FramelessWindowHint)  # our own title bar, in line with the tabs
-        self.setMouseTracking(True)
+        self.setWindowFlag(Qt.FramelessWindowHint)
         self.setWindowTitle("P2Pool Node")
         self.setFocusPolicy(Qt.ClickFocus)
-        self.resize(880, 600)
-        self.setMinimumSize(760, 600)
+        self.setFixedSize(880, 600)
         self.blurred = False
-        self.told_tray = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 18)
@@ -513,21 +531,6 @@ class Window(QWidget):
         self.pill = Pill(self)
         self.pill.lower()
         self.pill_anim = QPropertyAnimation(self.pill, b"geometry", duration=ms(320), easingCurve=EASE)
-        head.addSpacing(18)
-        self.btn_max = None
-        for icon, fallback, tip, slot, name in (
-                ("window-minimize", "\u2212", "Minimize", self.showMinimized, "win"),
-                ("window-maximize", "+", "Maximize", self.toggle_max, "win"),
-                ("window-close", "\u2715", "Close to tray", self.close, "winclose")):
-            b = button("", slot, name)
-            b.setFixedSize(32, 32)
-            b.setToolTip(tip)
-            ic = QIcon.fromTheme(icon)
-            b.setIcon(tinted(ic, 18)) if not ic.isNull() else b.setText(fallback)
-            b.setIconSize(QSize(18, 18))
-            head.addWidget(b)
-            if tip == "Maximize":
-                self.btn_max = b
         root.addLayout(head)
         root.addWidget(self.stack, 1)
 
@@ -620,14 +623,14 @@ class Window(QWidget):
         self.log_group.button(0).setChecked(True)
 
         self.setStyleSheet(qss(app.sans, app.mono))
+        self.popup = make_popup(self)
 
     # glass
-    RADIUS, EDGE = 14, 6
+    RADIUS = 14
 
     def shape(self):
         path = QPainterPath()
-        r = 0 if self.isMaximized() else self.RADIUS
-        path.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), r, r)
+        path.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), self.RADIUS, self.RADIUS)
         return path
 
     def paintEvent(self, _):
@@ -635,86 +638,44 @@ class Window(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         path = self.shape()
         p.fillPath(path, GLASS if self.blurred else GLASS_NO_BLUR)
-        p.setPen(QColor(255, 255, 255, 30))  # hairline edge; frameless windows get no KWin border
+        p.setPen(QColor(255, 255, 255, 30))  # hairline edge
         p.drawPath(path)
         p.end()
-
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        QTimer.singleShot(0, lambda: self.move_pill(False))
-        if self.isVisible():
-            self._blur(focus=False)
-
-    def changeEvent(self, e):
-        super().changeEvent(e)
-        if e.type() == QEvent.WindowStateChange and self.btn_max:
-            m = self.isMaximized()
-            self.btn_max.setIcon(tinted(QIcon.fromTheme("window-restore" if m else "window-maximize"), 18))
-            self.btn_max.setToolTip("Restore" if m else "Maximize")
-            self.update()
-
-    def toggle_max(self):
-        self.showNormal() if self.isMaximized() else self.showMaximized()
-
-    # frameless move/resize: hand both to the compositor (works on Wayland)
-    def edges_at(self, pos):
-        if self.isMaximized():
-            return Qt.Edges()
-        e, w, h, d = Qt.Edges(), self.width(), self.height(), self.EDGE
-        if pos.x() <= d: e |= Qt.LeftEdge
-        if pos.x() >= w - d: e |= Qt.RightEdge
-        if pos.y() <= d: e |= Qt.TopEdge
-        if pos.y() >= h - d: e |= Qt.BottomEdge
-        return e
-
-    def in_title_bar(self, pos):
-        return pos.y() <= self.mark.geometry().bottom() + 12
-
-    def mousePressEvent(self, e):
-        if e.button() != Qt.LeftButton:
-            return super().mousePressEvent(e)
-        pos = e.position().toPoint()
-        edges = self.edges_at(pos)
-        if edges:
-            self.windowHandle().startSystemResize(edges)
-        elif self.in_title_bar(pos):
-            self.windowHandle().startSystemMove()
-        else:
-            super().mousePressEvent(e)
-
-    def mouseDoubleClickEvent(self, e):
-        if e.button() == Qt.LeftButton and self.in_title_bar(e.position().toPoint()):
-            self.toggle_max()
-
-    def mouseMoveEvent(self, e):
-        edges = self.edges_at(e.position().toPoint())
-        cursors = {Qt.LeftEdge: Qt.SizeHorCursor, Qt.RightEdge: Qt.SizeHorCursor,
-                   Qt.TopEdge: Qt.SizeVerCursor, Qt.BottomEdge: Qt.SizeVerCursor,
-                   Qt.LeftEdge | Qt.TopEdge: Qt.SizeFDiagCursor, Qt.RightEdge | Qt.BottomEdge: Qt.SizeFDiagCursor,
-                   Qt.RightEdge | Qt.TopEdge: Qt.SizeBDiagCursor, Qt.LeftEdge | Qt.BottomEdge: Qt.SizeBDiagCursor}
-        c = cursors.get(edges)
-        self.setCursor(c) if c else self.unsetCursor()
-        super().mouseMoveEvent(e)
 
     def showEvent(self, e):
         super().showEvent(e)
         QTimer.singleShot(0, self._blur)  # the Wayland surface must exist first
         QTimer.singleShot(0, lambda: self.move_pill(False))
+        QTimer.singleShot(0, lambda: rise_in(self.stack))
 
-    def _blur(self, focus=True):
+    def _blur(self):
         self.blurred = enable_blur(self, QRegion(self.shape().toFillPolygon().toPolygon()))
         self.update()
-        if focus:
-            self.setFocus()  # don't start with a focus ring on the first tab
+        self.setFocus()  # don't start with a focus ring on the first tab
+
+    # popup: close on Escape, or when focus goes to another app
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(e)
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() == QEvent.ActivationChange and self.isVisible() and not self.isActiveWindow():
+            QTimer.singleShot(0, self._dismiss_if_elsewhere)
+
+    def _dismiss_if_elsewhere(self):
+        # focus went to our own dialog (install confirm, unsaved changes): stay open
+        if QApplication.activeModalWidget() or QApplication.activeWindow() or not self.isVisible():
+            return
+        self.app.dismissed_at = time.monotonic()
+        self.close()
 
     def closeEvent(self, e):
         e.ignore()
         self.hide()
         self.app.stop_follow()
-        if not self.told_tray:
-            self.told_tray = True
-            self.app.tray.showMessage("P2Pool Node", "Still running in the tray. Your nodes keep running too.",
-                                      mark_icon((True, True)), 4000)
 
     # pages
     def move_pill(self, animate):
@@ -732,18 +693,8 @@ class Window(QWidget):
         self.stack.setCurrentIndex(i)
         self.tabs.button(i).setChecked(True)
         self.move_pill(True)
-        if changed and ANIM:
-            page = self.stack.widget(i)
-            eff = QGraphicsOpacityEffect(page)
-            page.setGraphicsEffect(eff)
-            grp = QParallelAnimationGroup(page)
-            fade = QPropertyAnimation(eff, b"opacity", duration=ms(260), easingCurve=EASE, startValue=0.0, endValue=1.0)
-            rise = QPropertyAnimation(page, b"pos", duration=ms(320), easingCurve=EASE,
-                                      startValue=QPoint(0, 14), endValue=QPoint(0, 0))
-            grp.addAnimation(fade)
-            grp.addAnimation(rise)
-            grp.finished.connect(lambda: page.setGraphicsEffect(None))
-            grp.start(QAbstractAnimation.DeleteWhenStopped)
+        if changed:
+            rise_in(self.stack.widget(i))
         if i == 2:
             self.show_log(self.log_key)
         else:
@@ -826,6 +777,7 @@ class App:
         self.status, self.versions, self.job_lines = {}, {}, []
         self.follow_gen, self.follow_proc = 0, None
         self.pulse_t = 0.0
+        self.dismissed_at = 0.0
 
         self.win = Window(self)
         self.tray = QSystemTrayIcon(mark_icon((False, False)))
@@ -879,7 +831,10 @@ class App:
             self.win.show_log(self.win.log_key)
 
     def toggle_window(self):
-        self.win.close() if self.win.isVisible() else self.show_window()
+        if self.win.isVisible():
+            self.win.close()
+        elif time.monotonic() - self.dismissed_at > 0.4:  # this click is what just dismissed it
+            self.show_window()
 
     def open_dashboard(self):
         webbrowser.open(core.api_url(core.TOML.read_text()) + "/dashboard")
